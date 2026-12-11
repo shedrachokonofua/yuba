@@ -165,7 +165,18 @@ func (r *Repo) CreateWorktreeSnapshot(ctx context.Context, message string, scanC
 	if err != nil {
 		return nil, err
 	}
-	commitSHA, err := r.run(ctx, env, "commit-tree", treeID, "-p", baseSHA, "-m", message)
+	commitEnv := append([]string{}, env...)
+	if os.Getenv("GIT_AUTHOR_NAME") == "" {
+		if n, _ := r.run(ctx, nil, "config", "user.name"); n == "" {
+			commitEnv = append(commitEnv, "GIT_AUTHOR_NAME=yuba", "GIT_COMMITTER_NAME=yuba")
+		}
+	}
+	if os.Getenv("GIT_AUTHOR_EMAIL") == "" {
+		if e, _ := r.run(ctx, nil, "config", "user.email"); e == "" {
+			commitEnv = append(commitEnv, "GIT_AUTHOR_EMAIL=yuba@local", "GIT_COMMITTER_EMAIL=yuba@local")
+		}
+	}
+	commitSHA, err := r.run(ctx, commitEnv, "commit-tree", treeID, "-p", baseSHA, "-m", message)
 	if err != nil {
 		return nil, err
 	}
