@@ -23,17 +23,17 @@ import (
 )
 
 type Options struct {
-	Mode          engine.Mode
-	Fast          bool
-	ForceLocal    bool
-	ForceRemote   bool
-	AllowAddrs    []string
-	AckRevert     []string
-	TakeWIP       bool
-	IgnoreTTL     bool
-	AutoApprove   bool
-	Out           io.Writer
-	In            io.Reader
+	Mode        engine.Mode
+	Fast        bool
+	ForceLocal  bool
+	ForceRemote bool
+	AllowAddrs  []string
+	AckRevert   []string
+	TakeWIP     bool
+	IgnoreTTL   bool
+	AutoApprove bool
+	Out         io.Writer
+	In          io.Reader
 }
 
 type Orchestrator struct {

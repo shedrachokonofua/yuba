@@ -32,25 +32,25 @@ type PlanArtifact struct {
 
 // PlanSummary is ALWAYS redacted—zero secret attribute values ever cross this boundary.
 type PlanSummary struct {
-	Add            int                     `json:"add"`
-	Change         int                     `json:"change"`
-	Destroy        int                     `json:"destroy"`
-	Replace        int                     `json:"replace"`
-	Forget         int                     `json:"forget"`
-	HasStructural  bool                    `json:"has_structural"`
-	StructuralWhy  []string                `json:"structural_reasons,omitempty"`
-	Changes        []ledger.RedactedChange `json:"changes,omitempty"`
-	PlanSHA256     string                  `json:"plan_sha256,omitempty"`
-	PreviewOnly    bool                    `json:"preview_only,omitempty"` // true for Ansible
+	Add           int                     `json:"add"`
+	Change        int                     `json:"change"`
+	Destroy       int                     `json:"destroy"`
+	Replace       int                     `json:"replace"`
+	Forget        int                     `json:"forget"`
+	HasStructural bool                    `json:"has_structural"`
+	StructuralWhy []string                `json:"structural_reasons,omitempty"`
+	Changes       []ledger.RedactedChange `json:"changes,omitempty"`
+	PlanSHA256    string                  `json:"plan_sha256,omitempty"`
+	PreviewOnly   bool                    `json:"preview_only,omitempty"` // true for Ansible
 }
 
 type PlanOptions struct {
-	WorkDir    string
-	Env        map[string]string
-	Fast       bool
-	Mode       Mode
-	MirrorDir  string // optional read-only provider filesystem_mirror
-	Out        io.Writer
+	WorkDir   string
+	Env       map[string]string
+	Fast      bool
+	Mode      Mode
+	MirrorDir string // optional read-only provider filesystem_mirror
+	Out       io.Writer
 }
 
 type ApplyOptions struct {

@@ -65,9 +65,9 @@ type OutputMsg struct {
 }
 
 type SummaryMsg struct {
-	RunID   string              `json:"run_id"`
-	State   RunState            `json:"state"`
-	Summary *engine.PlanSummary `json:"summary"`
+	RunID      string                 `json:"run_id"`
+	State      RunState               `json:"state"`
+	Summary    *engine.PlanSummary    `json:"summary"`
 	Violations []engine.GateViolation `json:"violations,omitempty"`
 }
 
