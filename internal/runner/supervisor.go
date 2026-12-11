@@ -1,0 +1,403 @@
+package runner
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"path/filepath"
+	"sync"
+	"time"
+
+	"github.com/shedrachokonofua/yuba/internal/creds"
+	"github.com/shedrachokonofua/yuba/internal/engine"
+	"github.com/shedrachokonofua/yuba/internal/ledger"
+)
+
+// PlanExecutor executes the plan & apply phases inside the supervisor (injectable for tests).
+type PlanExecutor interface {
+	RunPlan(ctx context.Context, req *SubmitMsg, out io.Writer) (*engine.PlanArtifact, *engine.PlanSummary, []engine.GateViolation, error)
+	RunApply(ctx context.Context, req *SubmitMsg, art *engine.PlanArtifact, applyCreds *creds.Payload, out io.Writer) (*engine.ApplyResult, error)
+}
+
+// Supervisor owns the single-run state machine inside `yuba-run@<id>.service`.
+type Supervisor struct {
+	RunID      string
+	SocketPath string
+	LogPath    string
+	Executor   PlanExecutor
+
+	mu         sync.Mutex
+	state      RunState
+	submitReq  *SubmitMsg
+	artifact   *engine.PlanArtifact
+	summary    *engine.PlanSummary
+	violations []engine.GateViolation
+	approvedBy *ledger.Actor
+	errMsg     string
+	startedAt  time.Time
+	updatedAt  time.Time
+
+	approveCh chan ApproveMsg
+	cancelCh  chan string
+	doneCh    chan struct{}
+}
+
+func NewSupervisor(runID, socketPath, logPath string, exec PlanExecutor) *Supervisor {
+	now := time.Now().UTC()
+	return &Supervisor{
+		RunID:      runID,
+		SocketPath: socketPath,
+		LogPath:    logPath,
+		Executor:   exec,
+		state:      StatePlanning,
+		startedAt:  now,
+		updatedAt:  now,
+		approveCh:  make(chan ApproveMsg, 1),
+		cancelCh:   make(chan string, 4),
+		doneCh:     make(chan struct{}),
+	}
+}
+
+// Serve binds control.sock, sends sd_notify READY=1 if NOTIFY_SOCKET is set,
+// and serves control frames until the run reaches a terminal state and ctx ends.
+func (s *Supervisor) Serve(ctx context.Context) error {
+	if err := os.MkdirAll(filepath.Dir(s.SocketPath), 0o700); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(s.LogPath), 0o750); err != nil {
+		return err
+	}
+	_ = os.Remove(s.SocketPath)
+	ln, err := net.Listen("unix", s.SocketPath)
+	if err != nil {
+		return fmt.Errorf("listen %s: %w", s.SocketPath, err)
+	}
+	defer ln.Close()
+	_ = os.Chmod(s.SocketPath, 0o660)
+
+	// Notify systemd that control.sock is listening (Type=notify -> zero startup race).
+	sdNotifyReady()
+
+	go func() {
+		<-ctx.Done()
+		_ = ln.Close()
+	}()
+
+	for {
+		conn, err := ln.Accept()
+		if err != nil {
+			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
+				return nil
+			}
+			return err
+		}
+		go s.handleConn(ctx, conn)
+	}
+}
+
+func (s *Supervisor) handleConn(ctx context.Context, conn net.Conn) {
+	defer conn.Close()
+
+	// Verify peer identity via Unix socket peer credentials where supported.
+	if err := verifyPeerCred(conn); err != nil {
+		_ = WriteFrame(conn, FrameError, ErrorMsg{Code: "unauthorized", Message: err.Error()})
+		return
+	}
+
+	for {
+		typ, body, err := ReadFrame(conn)
+		if err != nil {
+			return
+		}
+		switch typ {
+		case FrameHello:
+			var h HelloMsg
+			if err := json.Unmarshal(body, &h); err != nil || h.Proto != ProtocolVersion {
+				_ = WriteFrame(conn, FrameError, ErrorMsg{Code: "proto_mismatch", Message: "unsupported protocol version"})
+				return
+			}
+			_ = WriteFrame(conn, FrameHello, HelloMsg{Proto: ProtocolVersion, Role: "supervisor"})
+
+		case FrameSubmit:
+			var req SubmitMsg
+			if err := json.Unmarshal(body, &req); err != nil {
+				_ = WriteFrame(conn, FrameError, ErrorMsg{Code: "bad_request", Message: err.Error()})
+				continue
+			}
+			s.mu.Lock()
+			if s.submitReq != nil {
+				s.mu.Unlock()
+				_ = WriteFrame(conn, FrameError, ErrorMsg{Code: "already_submitted", Message: "run already submitted"})
+				continue
+			}
+			s.submitReq = &req
+			s.mu.Unlock()
+			go s.runLifecycle(ctx, &req)
+			_ = WriteFrame(conn, FrameStatus, s.snapshotStatus())
+
+		case FrameApprove:
+			var msg ApproveMsg
+			if err := json.Unmarshal(body, &msg); err != nil {
+				_ = WriteFrame(conn, FrameError, ErrorMsg{Code: "bad_request", Message: err.Error()})
+				continue
+			}
+			if err := s.tryApprove(msg); err != nil {
+				_ = WriteFrame(conn, FrameError, ErrorMsg{Code: "approve_rejected", Message: err.Error()})
+				continue
+			}
+			_ = WriteFrame(conn, FrameStatus, s.snapshotStatus())
+
+		case FrameCancel:
+			var msg CancelMsg
+			_ = json.Unmarshal(body, &msg)
+			select {
+			case s.cancelCh <- msg.Mode:
+			default:
+			}
+			_ = WriteFrame(conn, FrameStatus, s.snapshotStatus())
+
+		case FrameStatus:
+			_ = WriteFrame(conn, FrameStatus, s.snapshotStatus())
+
+		case FrameAttach:
+			var msg AttachMsg
+			if err := json.Unmarshal(body, &msg); err != nil {
+				_ = WriteFrame(conn, FrameError, ErrorMsg{Code: "bad_request", Message: err.Error()})
+				continue
+			}
+			s.streamLog(ctx, conn, msg.Offset)
+			return
+		}
+	}
+}
+
+func (s *Supervisor) tryApprove(msg ApproveMsg) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.state == StateApplying || s.state == StateSucceeded {
+		who := "unknown"
+		if s.approvedBy != nil {
+			who = s.approvedBy.User
+			if s.approvedBy.KeyID != "" {
+				who = s.approvedBy.KeyID
+			}
+		}
+		return fmt.Errorf("already approved by %s", who)
+	}
+	if s.state != StateAwaiting {
+		return fmt.Errorf("cannot approve run in state %s", s.state)
+	}
+	if s.artifact == nil || msg.PlanSHA256 != s.artifact.SHA256 {
+		return fmt.Errorf("plan hash mismatch (TOCTOU guard): expected %s", s.artifact.SHA256)
+	}
+	s.state = StateApplying
+	actorCopy := msg.Actor
+	s.approvedBy = &actorCopy
+	s.updatedAt = time.Now().UTC()
+
+	select {
+	case s.approveCh <- msg:
+		return nil
+	default:
+		return errors.New("approval channel busy")
+	}
+}
+
+func (s *Supervisor) runLifecycle(ctx context.Context, req *SubmitMsg) {
+	defer close(s.doneCh)
+
+	logFile, err := os.OpenFile(s.LogPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o640)
+	if err != nil {
+		s.fail(fmt.Errorf("open output log: %w", err))
+		return
+	}
+	defer logFile.Close()
+
+	runCtx, cancelRun := context.WithCancel(ctx)
+	defer cancelRun()
+
+	// Phase 1: PLAN using read-only PlanCreds.
+	art, sum, viols, err := s.Executor.RunPlan(runCtx, req, logFile)
+	// Scrub PLAN credentials immediately before entering AWAITING!
+	req.PlanCreds = nil
+
+	if err != nil {
+		s.fail(err)
+		return
+	}
+
+	s.mu.Lock()
+	s.artifact = art
+	s.summary = sum
+	s.violations = viols
+	if len(viols) > 0 || req.Mode == engine.ModePlan {
+		if len(viols) > 0 {
+			s.state = StateFailed
+			s.errMsg = fmt.Sprintf("gate blocked %d change(s)", len(viols))
+		} else {
+			s.state = StateSucceeded
+		}
+		s.updatedAt = time.Now().UTC()
+		s.mu.Unlock()
+		return
+	}
+	s.state = StateAwaiting
+	s.updatedAt = time.Now().UTC()
+	s.mu.Unlock()
+
+	ttl := req.ApprovalTTL
+	if ttl <= 0 {
+		ttl = 15 * time.Minute
+	}
+	timer := time.NewTimer(ttl)
+	defer timer.Stop()
+
+	var approval ApproveMsg
+	select {
+	case approval = <-s.approveCh:
+	case <-timer.C:
+		s.mu.Lock()
+		if s.state == StateAwaiting {
+			s.state = StateExpired
+			s.errMsg = "approval TTL expired"
+			s.updatedAt = time.Now().UTC()
+		}
+		s.mu.Unlock()
+		return
+	case <-s.cancelCh:
+		s.mu.Lock()
+		s.state = StateCancelled
+		s.errMsg = "cancelled while awaiting approval"
+		s.updatedAt = time.Now().UTC()
+		s.mu.Unlock()
+		return
+	case <-ctx.Done():
+		s.mu.Lock()
+		s.state = StateCancelled
+		s.updatedAt = time.Now().UTC()
+		s.mu.Unlock()
+		return
+	}
+
+	// Phase 2: APPLY using freshly minted ApplyCreds received in ApproveMsg.
+	_, applyErr := s.Executor.RunApply(runCtx, req, art, approval.ApplyCreds, logFile)
+	// Immediately scrub APPLY credentials after child process exits.
+	approval.ApplyCreds = nil
+
+	s.mu.Lock()
+	if applyErr != nil {
+		s.state = StateFailed
+		s.errMsg = applyErr.Error()
+	} else {
+		s.state = StateSucceeded
+	}
+	s.updatedAt = time.Now().UTC()
+	s.mu.Unlock()
+}
+
+func (s *Supervisor) fail(err error) {
+	s.mu.Lock()
+	s.state = StateFailed
+	s.errMsg = err.Error()
+	s.updatedAt = time.Now().UTC()
+	s.mu.Unlock()
+}
+
+func (s *Supervisor) snapshotStatus() StatusMsg {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	msg := StatusMsg{
+		RunID:      s.RunID,
+		State:      s.state,
+		ApprovedBy: s.approvedBy,
+		Summary:    s.summary,
+		Error:      s.errMsg,
+		StartedAt:  s.startedAt,
+		UpdatedAt:  s.updatedAt,
+	}
+	if s.submitReq != nil {
+		msg.Stack = s.submitReq.Stack
+		msg.Actor = s.submitReq.Actor
+	}
+	if s.artifact != nil {
+		msg.PlanSHA256 = s.artifact.SHA256
+	}
+	return msg
+}
+
+func (s *Supervisor) streamLog(ctx context.Context, conn net.Conn, offset int64) {
+	pos := offset
+	buf := make([]byte, 32*1024)
+	sentSummary := false
+
+	for {
+		if f, err := os.Open(s.LogPath); err == nil {
+			if _, err := f.Seek(pos, io.SeekStart); err == nil {
+				for {
+					n, rerr := f.Read(buf)
+					if n > 0 {
+						chunk := append([]byte(nil), buf[:n]...)
+						if werr := WriteFrame(conn, FrameOutput, OutputMsg{
+							RunID:  s.RunID,
+							Offset: pos,
+							Data:   chunk,
+						}); werr != nil {
+							_ = f.Close()
+							return
+						}
+						pos += int64(n)
+					}
+					if rerr != nil {
+						break
+					}
+				}
+			}
+			_ = f.Close()
+		}
+
+		st := s.snapshotStatus()
+		if !sentSummary && (st.State == StateAwaiting || st.State.IsTerminal()) && st.Summary != nil {
+			s.mu.Lock()
+			viols := s.violations
+			s.mu.Unlock()
+			_ = WriteFrame(conn, FrameSummary, SummaryMsg{
+				RunID:      s.RunID,
+				State:      st.State,
+				Summary:    st.Summary,
+				Violations: viols,
+			})
+			sentSummary = true
+		}
+
+		if st.State.IsTerminal() {
+			_ = WriteFrame(conn, FrameOutput, OutputMsg{RunID: s.RunID, Offset: pos, EOF: true})
+			_ = WriteFrame(conn, FrameStatus, st)
+			return
+		}
+
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(40 * time.Millisecond):
+		}
+	}
+}
+
+// sdNotifyReady sends READY=1 to systemd's NOTIFY_SOCKET if running under systemd.
+func sdNotifyReady() {
+	sock := os.Getenv("NOTIFY_SOCKET")
+	if sock == "" {
+		return
+	}
+	conn, err := net.DialUnix("unixgram", nil, &net.UnixAddr{Name: sock, Net: "unixgram"})
+	if err != nil {
+		return
+	}
+	defer conn.Close()
+	_, _ = conn.Write([]byte("READY=1"))
+}

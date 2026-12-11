@@ -4,7 +4,7 @@
 
 > *Yuba* (湯葉) is the thin, delicate skin that forms on top of heated soy milk before it becomes tofu. `yuba` sits lightly on top of your existing OpenTofu stacks—without replacing your HCL, your state backend, or your providers.
 
-[![Status: Design / Pre-1.0](https://img.shields.io/badge/status-RFC%20%2F%20README--driven-blue)](#status--roadmap)
+[![Status: Alpha (v0.1.0)](https://img.shields.io/badge/status-alpha%20v0.1.0-blue)](#status--roadmap)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-green)](LICENSE)
 [![Go](https://img.shields.io/badge/go-1.24%2B-00ADD8)](https://go.dev)
 
@@ -611,16 +611,18 @@ Run `yuba mcp` to expose a **strictly read-only** Model Context Protocol server 
 
 ## Status & Roadmap
 
-`yuba` is currently in **README-driven design** before initial Go implementation (`github.com/shedrachokonofua/yuba`):
+`yuba` **v0.1.0-alpha** is implemented and tested (`go test -race ./...`, pure-Go static builds for `linux/amd64`, `linux/arm64`, and `darwin/arm64`):
 
 - [x] Architecture & security design (v2 protocol, S3 fenced ledger, `yuba-run@.service`, `yuba.yml` JSON Schema)
-- [ ] Core Go binary: config loader + JSON Schema validation + credential helper protocol + `yuba doctor`
-- [ ] S3 CAS lease (with fencing tokens) + split ledger (`head.json` + immutable `runs/<id>.json`) + `yuba status`
-- [ ] OpenTofu adapter (`plan`, `apply` patch gate, `reconcile`, 2-phase `--fast`, `apply -json` provenance)
-- [ ] Auto-WIP snapshots (`refs/yuba/wip/<stack>`), `gitleaks` gate, `yuba resume`, `yuba wip drop`
-- [ ] Remote runner (`yuba runner ssh` + `yuba runner supervise` + `yuba-run@.service` + NixOS module + `yuba runs`)
-- [ ] NixOS & Ansible adapters
-- [ ] Read-only `yuba mcp` server
+- [x] Core Go binary: config loader + strict YAML validation + credential helper protocol + `yuba doctor`
+- [x] S3 CAS lease (with monotonic fencing tokens) + split ledger (`head.json` + immutable `runs/<id>.json`) + `yuba status`
+- [x] OpenTofu adapter (`plan`, `apply` patch gate, `reconcile`, 2-phase `--fast`, `apply -json` partial provenance)
+- [x] Auto-WIP snapshots (`refs/yuba/wip/<stack>`), `gitleaks` gate, `yuba resume`, `yuba wip drop`
+- [x] Remote runner (`yuba runner ssh` + `yuba runner supervise` + `yuba-run@.service` + NixOS module + `yuba runs`)
+- [x] NixOS & Ansible adapters
+- [x] Read-only `yuba mcp` server
+- [ ] Live end-to-end integration test suite against S3 / Ceph RGW + systemd runner VM
+- [ ] Per-run `TF_ENCRYPTION` plan-file encryption & `yuba-cache-fill` mirror helper unit
 
 ---
 

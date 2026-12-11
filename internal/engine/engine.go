@@ -1,0 +1,173 @@
+package engine
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"strings"
+
+	"github.com/bmatcuk/doublestar/v4"
+	"github.com/shedrachokonofua/yuba/internal/config"
+	"github.com/shedrachokonofua/yuba/internal/ledger"
+)
+
+type Mode string
+
+const (
+	ModePlan      Mode = "plan"
+	ModePatch     Mode = "patch"
+	ModeReconcile Mode = "reconcile"
+)
+
+// PlanArtifact is an engine-specific handle bound to the exact reviewed preview
+// (saved plan.bin for tofu, built store path for nixos, playbook preview for ansible).
+type PlanArtifact struct {
+	Path            string
+	SHA256          string
+	EngineVersion   string
+	Targeted        bool
+	TargetAddresses []string
+	StorePaths      map[string]string // nixos target -> /nix/store/...
+}
+
+// PlanSummary is ALWAYS redacted—zero secret attribute values ever cross this boundary.
+type PlanSummary struct {
+	Add            int                     `json:"add"`
+	Change         int                     `json:"change"`
+	Destroy        int                     `json:"destroy"`
+	Replace        int                     `json:"replace"`
+	Forget         int                     `json:"forget"`
+	HasStructural  bool                    `json:"has_structural"`
+	StructuralWhy  []string                `json:"structural_reasons,omitempty"`
+	Changes        []ledger.RedactedChange `json:"changes,omitempty"`
+	PlanSHA256     string                  `json:"plan_sha256,omitempty"`
+	PreviewOnly    bool                    `json:"preview_only,omitempty"` // true for Ansible
+}
+
+type PlanOptions struct {
+	WorkDir    string
+	Env        map[string]string
+	Fast       bool
+	Mode       Mode
+	MirrorDir  string // optional read-only provider filesystem_mirror
+	Out        io.Writer
+}
+
+type ApplyOptions struct {
+	WorkDir string
+	Env     map[string]string
+	Out     io.Writer
+}
+
+type ApplyResult struct {
+	AppliedAddrs []string
+	FailedAddrs  []string
+	Err          error
+}
+
+type GatePolicy struct {
+	Mode         Mode
+	Remote       bool
+	AllowAddrs   map[string]bool
+	AllowReplace map[string]bool
+	ProtectGlobs []string
+}
+
+type GateViolation struct {
+	Address string
+	Reason  string
+}
+
+// Adapter is the unified engine interface implemented by tofu, nixos, and ansible.
+type Adapter interface {
+	Name() string
+	Version(ctx context.Context, env map[string]string) (string, error)
+	Plan(ctx context.Context, st config.StackConfig, opts PlanOptions) (*PlanArtifact, *PlanSummary, error)
+	Apply(ctx context.Context, st config.StackConfig, art *PlanArtifact, opts ApplyOptions) (*ApplyResult, error)
+}
+
+// New returns the concrete Adapter for a stack engine.
+func New(engineName string) (Adapter, error) {
+	switch engineName {
+	case "tofu":
+		return &TofuAdapter{}, nil
+	case "nixos":
+		return &NixOSAdapter{}, nil
+	case "ansible":
+		return &AnsibleAdapter{}, nil
+	default:
+		return nil, fmt.Errorf("unsupported engine %q", engineName)
+	}
+}
+
+// EvaluateGate checks a RedactedSummary against Formae-style patch/reconcile & runner protection rules.
+func EvaluateGate(sum *PlanSummary, pol GatePolicy) []GateViolation {
+	var violations []GateViolation
+	for _, ch := range sum.Changes {
+		// Protected resource globs are blocked on remote runners.
+		if pol.Remote {
+			for _, g := range pol.ProtectGlobs {
+				if ok, err := doublestar.Match(g, ch.Address); err == nil && ok {
+					violations = append(violations, GateViolation{
+						Address: ch.Address,
+						Reason:  fmt.Sprintf("protected resource (%s) cannot be modified from a remote runner; use --local", g),
+					})
+				}
+			}
+		}
+
+		if pol.Mode != ModePatch {
+			continue
+		}
+
+		actionKind := classifyActions(ch.Actions)
+		switch actionKind {
+		case "delete", "forget":
+			if !pol.AllowAddrs[ch.Address] {
+				violations = append(violations, GateViolation{
+					Address: ch.Address,
+					Reason:  fmt.Sprintf("patch mode blocks %s (re-run with --allow=%s or use `yuba reconcile`)", actionKind, ch.Address),
+				})
+			}
+		case "replace":
+			if !pol.AllowAddrs[ch.Address] && !pol.AllowReplace[ch.Type] {
+				violations = append(violations, GateViolation{
+					Address: ch.Address,
+					Reason:  fmt.Sprintf("patch mode blocks replace on %s (re-run with --allow=%s or add %q to gate.allow_replace)", ch.Type, ch.Address, ch.Type),
+				})
+			}
+		}
+	}
+	return violations
+}
+
+func classifyActions(actions []string) string {
+	joined := strings.Join(actions, ",")
+	switch joined {
+	case "create":
+		return "create"
+	case "update":
+		return "update"
+	case "delete":
+		return "delete"
+	case "forget":
+		return "forget"
+	case "delete,create", "create,delete":
+		return "replace"
+	case "no-op", "read", "":
+		return "no-op"
+	default:
+		return joined
+	}
+}
+
+func mergeEnv(extra map[string]string) []string {
+	if len(extra) == 0 {
+		return nil
+	}
+	res := make([]string, 0, len(extra))
+	for k, v := range extra {
+		res = append(res, k+"="+v)
+	}
+	return res
+}

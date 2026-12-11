@@ -1,0 +1,226 @@
+package gitx
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+)
+
+type Repo struct {
+	Dir string
+}
+
+func Open(dir string) *Repo {
+	return &Repo{Dir: dir}
+}
+
+func (r *Repo) run(ctx context.Context, extraEnv []string, args ...string) (string, error) {
+	cmd := exec.CommandContext(ctx, "git", args...)
+	cmd.Dir = r.Dir
+	if len(extraEnv) > 0 {
+		cmd.Env = append(os.Environ(), extraEnv...)
+	}
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return "", fmt.Errorf("git %s: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(stderr.String()))
+	}
+	return strings.TrimSpace(stdout.String()), nil
+}
+
+func (r *Repo) HeadSHA(ctx context.Context) (string, error) {
+	return r.run(ctx, nil, "rev-parse", "HEAD")
+}
+
+func (r *Repo) BranchName(ctx context.Context) string {
+	b, err := r.run(ctx, nil, "rev-parse", "--abbrev-ref", "HEAD")
+	if err != nil || b == "" {
+		return "detached"
+	}
+	return b
+}
+
+func (r *Repo) IsDirty(ctx context.Context) (bool, error) {
+	out, err := r.run(ctx, nil, "status", "--porcelain")
+	if err != nil {
+		return false, err
+	}
+	return out != "", nil
+}
+
+func (r *Repo) FetchMainline(ctx context.Context, remote, mainline string) error {
+	_, err := r.run(ctx, nil, "fetch", "--quiet", remote, mainline)
+	return err
+}
+
+func (r *Repo) MainlineSHA(ctx context.Context, remote, mainline string) (string, error) {
+	return r.run(ctx, nil, "rev-parse", remote+"/"+mainline)
+}
+
+func (r *Repo) IsAncestor(ctx context.Context, ancestor, descendant string) (bool, error) {
+	cmd := exec.CommandContext(ctx, "git", "merge-base", "--is-ancestor", ancestor, descendant)
+	cmd.Dir = r.Dir
+	err := cmd.Run()
+	if err == nil {
+		return true, nil
+	}
+	if exitErr, ok := err.(*exec.ExitError); ok && exitErr.ExitCode() == 1 {
+		return false, nil
+	}
+	return false, fmt.Errorf("git merge-base --is-ancestor %s %s: %w", ancestor, descendant, err)
+}
+
+func (r *Repo) RemoteHasCommit(ctx context.Context, remote, sha string) bool {
+	out, err := r.run(ctx, nil, "branch", "-r", "--contains", sha)
+	if err != nil {
+		return false
+	}
+	for _, line := range strings.Split(out, "\n") {
+		if strings.HasPrefix(strings.TrimSpace(line), remote+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+// ChangedFiles returns repo-relative files modified between baseSHA and the current working tree
+// (including untracked non-ignored files).
+func (r *Repo) ChangedFiles(ctx context.Context, baseSHA string) ([]string, error) {
+	seen := map[string]bool{}
+	if baseSHA != "" {
+		if out, err := r.run(ctx, nil, "diff", "--name-only", baseSHA); err == nil && out != "" {
+			for _, f := range strings.Split(out, "\n") {
+				if f = strings.TrimSpace(f); f != "" {
+					seen[f] = true
+				}
+			}
+		}
+	}
+	if out, err := r.run(ctx, nil, "ls-files", "--others", "--exclude-standard"); err == nil && out != "" {
+		for _, f := range strings.Split(out, "\n") {
+			if f = strings.TrimSpace(f); f != "" {
+				seen[f] = true
+			}
+		}
+	}
+	res := make([]string, 0, len(seen))
+	for f := range seen {
+		res = append(res, f)
+	}
+	return res, nil
+}
+
+// TreeIDForPaths returns a git tree hash representing the repo state at rev.
+func (r *Repo) TreeID(ctx context.Context, rev string) (string, error) {
+	return r.run(ctx, nil, "rev-parse", rev+"^{tree}")
+}
+
+// SnapshotResult holds the commit and tree ID created in a temporary index (never mutating HEAD or .git/index).
+type SnapshotResult struct {
+	CommitSHA string
+	TreeID    string
+	BaseSHA   string
+}
+
+// CreateWorktreeSnapshot captures tracked + untracked-non-ignored working tree state using
+// a temporary GIT_INDEX_FILE, guaranteeing bundle == snapshot tree without touching the user's index.
+// If scanCmd is non-empty (e.g. [gitleaks, protect, --staged, --redact]), it runs with that temporary index.
+func (r *Repo) CreateWorktreeSnapshot(ctx context.Context, message string, scanCmd []string) (*SnapshotResult, error) {
+	baseSHA, err := r.HeadSHA(ctx)
+	if err != nil {
+		return nil, err
+	}
+	tmpDir, err := os.MkdirTemp("", "yuba-idx-*")
+	if err != nil {
+		return nil, err
+	}
+	defer os.RemoveAll(tmpDir)
+
+	tmpIdx := filepath.Join(tmpDir, "index")
+	env := []string{"GIT_INDEX_FILE=" + tmpIdx}
+
+	// Seed temp index from HEAD, then stage all tracked + untracked non-ignored files.
+	if _, err := r.run(ctx, env, "read-tree", baseSHA); err != nil {
+		return nil, err
+	}
+	if _, err := r.run(ctx, env, "add", "-A"); err != nil {
+		return nil, err
+	}
+
+	if len(scanCmd) > 0 {
+		cmd := exec.CommandContext(ctx, scanCmd[0], scanCmd[1:]...)
+		cmd.Dir = r.Dir
+		cmd.Env = append(os.Environ(), env...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			return nil, fmt.Errorf("secret scan failed (aborting snapshot): %w\n%s", err, strings.TrimSpace(string(out)))
+		}
+	}
+
+	treeID, err := r.run(ctx, env, "write-tree")
+	if err != nil {
+		return nil, err
+	}
+	commitSHA, err := r.run(ctx, env, "commit-tree", treeID, "-p", baseSHA, "-m", message)
+	if err != nil {
+		return nil, err
+	}
+	return &SnapshotResult{
+		CommitSHA: commitSHA,
+		TreeID:    treeID,
+		BaseSHA:   baseSHA,
+	}, nil
+}
+
+// PushWIPRef force-pushes commitSHA strictly to refs/yuba/wip/<stack> on the configured canonical remote.
+func (r *Repo) PushWIPRef(ctx context.Context, remote, ref string, commitSHA string) error {
+	_, err := r.run(ctx, nil, "push", "--force", remote, fmt.Sprintf("%s:%s", commitSHA, ref))
+	return err
+}
+
+// DeleteRemoteRef removes a remote WIP ref cleanly.
+func (r *Repo) DeleteRemoteRef(ctx context.Context, remote, ref string) error {
+	_, err := r.run(ctx, nil, "push", remote, ":"+ref)
+	return err
+}
+
+// FetchWIPRef explicitly fetches a non-branch ref (since default origin fetchspecs only track refs/heads/*).
+func (r *Repo) FetchWIPRef(ctx context.Context, remote, ref string) (string, error) {
+	if _, err := r.run(ctx, nil, "fetch", "--force", remote, fmt.Sprintf("+%s:%s", ref, ref)); err != nil {
+		return "", err
+	}
+	return r.run(ctx, nil, "rev-parse", ref)
+}
+
+// ArchiveCommit writes a deterministic tar archive of commitSHA (bundle == snapshot tree).
+func (r *Repo) ArchiveCommit(ctx context.Context, commitSHA string) ([]byte, error) {
+	cmd := exec.CommandContext(ctx, "git", "archive", "--format=tar", commitSHA)
+	cmd.Dir = r.Dir
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return nil, fmt.Errorf("git archive %s: %w: %s", commitSHA, err, strings.TrimSpace(stderr.String()))
+	}
+	return stdout.Bytes(), nil
+}
+
+// WithDetachedWorktree checks out rev in a temporary worktree for clean `yuba reconcile` runs.
+func (r *Repo) WithDetachedWorktree(ctx context.Context, rev string, fn func(wtDir string) error) error {
+	tmpDir, err := os.MkdirTemp("", "yuba-reconcile-*")
+	if err != nil {
+		return err
+	}
+	defer func() {
+		_, _ = r.run(context.Background(), nil, "worktree", "remove", "--force", tmpDir)
+		_ = os.RemoveAll(tmpDir)
+	}()
+	if _, err := r.run(ctx, nil, "worktree", "add", "--detach", tmpDir, rev); err != nil {
+		return err
+	}
+	return fn(tmpDir)
+}

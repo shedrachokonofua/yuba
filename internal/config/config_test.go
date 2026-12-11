@@ -1,0 +1,120 @@
+package config
+
+import (
+	"os"
+	"path/filepath"
+	"reflect"
+	"testing"
+)
+
+func TestLoadValidateAndProfiles(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("TEST_YUBA_BUCKET", "acme-state")
+	t.Setenv("GITLAB_CI", "true")
+
+	yml := `
+version: 1
+repo_id: acme
+ledger:
+  backend: s3
+  bucket: ${TEST_YUBA_BUCKET}
+credentials:
+  aws-ro: { builtin: aws-sso, profile: ro }
+  aws-rw: { builtin: aws-sso, profile: rw }
+runners:
+  lab: { ssh: yuba@runner.example }
+defaults:
+  runner: lab
+profiles:
+  ci:
+    match_env: [GITLAB_CI]
+    runner: local
+    approval: auto
+stacks:
+  apps:
+    engine: tofu
+    dir: tofu/apps
+    depends_on: [core]
+    watch: ["tofu/apps/**"]
+    credentials: { plan: [aws-ro], apply: [aws-rw] }
+  core:
+    engine: tofu
+    dir: tofu/core
+    watch: ["tofu/core/**", "config/**"]
+    run: local
+    credentials: { plan: [aws-ro], apply: [aws-rw] }
+`
+	cfgPath := filepath.Join(tmp, "yuba.yml")
+	if err := os.WriteFile(cfgPath, []byte(yml), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := Load(cfgPath, "")
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	if cfg.Ledger.Bucket != "acme-state" {
+		t.Fatalf("expected env expanded bucket, got %q", cfg.Ledger.Bucket)
+	}
+	if cfg.ActiveProf != "ci" || cfg.Defaults.Runner != "local" || cfg.Defaults.Approval != "auto" {
+		t.Fatalf("expected ci profile overlay, got prof=%q runner=%q approval=%q", cfg.ActiveProf, cfg.Defaults.Runner, cfg.Defaults.Approval)
+	}
+
+	order, err := cfg.ResolveOrder([]string{"apps", "core"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"core", "apps"}
+	if !reflect.DeepEqual(order, want) {
+		t.Fatalf("ResolveOrder = %v, want %v", order, want)
+	}
+
+	// DetectStacks on apps-only diff
+	got, err := cfg.DetectStacks(tmp, []string{"tofu/apps/main.tf"})
+	if err != nil || !reflect.DeepEqual(got, []string{"apps"}) {
+		t.Fatalf("DetectStacks(apps) = %v, %v", got, err)
+	}
+	// DetectStacks on unmatched file -> all stacks in DAG order
+	got, err = cfg.DetectStacks(tmp, []string{"README.md"})
+	if err != nil || !reflect.DeepEqual(got, []string{"core", "apps"}) {
+		t.Fatalf("DetectStacks(unmatched) = %v, %v", got, err)
+	}
+	// DetectStacks from cwd inside stack dir
+	got, err = cfg.DetectStacks(filepath.Join(tmp, "tofu", "core"), []string{"tofu/apps/main.tf"})
+	if err != nil || !reflect.DeepEqual(got, []string{"core"}) {
+		t.Fatalf("DetectStacks(cwd) = %v, %v", got, err)
+	}
+}
+
+func TestUnknownFieldsRejected(t *testing.T) {
+	tmp := t.TempDir()
+	yml := `
+version: 1
+repo_id: acme
+bogus_key: true
+ledger: { backend: s3, bucket: b }
+stacks: { core: { engine: tofu, dir: tofu } }
+`
+	p := filepath.Join(tmp, "yuba.yml")
+	_ = os.WriteFile(p, []byte(yml), 0o600)
+	if _, err := Load(p, ""); err == nil {
+		t.Fatal("expected error for unknown YAML key")
+	}
+}
+
+func TestCycleDetection(t *testing.T) {
+	tmp := t.TempDir()
+	yml := `
+version: 1
+repo_id: acme
+ledger: { backend: s3, bucket: b }
+stacks:
+  a: { engine: tofu, dir: a, depends_on: [b] }
+  b: { engine: tofu, dir: b, depends_on: [a] }
+`
+	p := filepath.Join(tmp, "yuba.yml")
+	_ = os.WriteFile(p, []byte(yml), 0o600)
+	if _, err := Load(p, ""); err == nil {
+		t.Fatal("expected cycle detection error")
+	}
+}

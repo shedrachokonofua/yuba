@@ -1,0 +1,265 @@
+package engine
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+
+	"github.com/shedrachokonofua/yuba/internal/config"
+	"github.com/shedrachokonofua/yuba/internal/ledger"
+)
+
+type TofuAdapter struct{}
+
+func (t *TofuAdapter) Name() string { return "tofu" }
+
+func (t *TofuAdapter) Version(ctx context.Context, env map[string]string) (string, error) {
+	cmd := exec.CommandContext(ctx, "tofu", "version", "-json")
+	cmd.Env = append(os.Environ(), mergeEnv(env)...)
+	out, err := cmd.Output()
+	if err != nil {
+		return "", fmt.Errorf("tofu version -json: %w", err)
+	}
+	var v struct {
+		TerraformVersion string `json:"terraform_version"`
+	}
+	if err := json.Unmarshal(out, &v); err != nil {
+		return "", err
+	}
+	return v.TerraformVersion, nil
+}
+
+// tofuPlanJSON is the minimal redacted subset parsed from `tofu show -json plan.bin`.
+// Deliberately omits `before` and `after` so sensitive attribute values are never retained in memory.
+type tofuPlanJSON struct {
+	ResourceChanges []struct {
+		Address         string `json:"address"`
+		PreviousAddress string `json:"previous_address"`
+		Type            string `json:"type"`
+		Change          struct {
+			Actions   []string `json:"actions"`
+			Importing *struct {
+				ID string `json:"id"`
+			} `json:"importing"`
+		} `json:"change"`
+	} `json:"resource_changes"`
+}
+
+// ParseTofuPlanJSON converts `tofu show -json` output into a strictly redacted PlanSummary.
+func ParseTofuPlanJSON(raw []byte) (*PlanSummary, error) {
+	var pj tofuPlanJSON
+	if err := json.Unmarshal(raw, &pj); err != nil {
+		return nil, fmt.Errorf("parse tofu plan JSON: %w", err)
+	}
+	sum := &PlanSummary{}
+	for _, rc := range pj.ResourceChanges {
+		kind := classifyActions(rc.Change.Actions)
+		if rc.Change.Importing != nil {
+			sum.HasStructural = true
+			sum.StructuralWhy = append(sum.StructuralWhy, "import:"+rc.Address)
+		}
+		if rc.PreviousAddress != "" && rc.PreviousAddress != rc.Address {
+			sum.HasStructural = true
+			sum.StructuralWhy = append(sum.StructuralWhy, "moved:"+rc.Address)
+		}
+		if kind == "no-op" {
+			continue
+		}
+		switch kind {
+		case "create":
+			sum.Add++
+		case "update":
+			sum.Change++
+		case "delete":
+			sum.Destroy++
+			sum.HasStructural = true
+			sum.StructuralWhy = append(sum.StructuralWhy, "delete:"+rc.Address)
+		case "replace":
+			sum.Replace++
+			sum.HasStructural = true
+			sum.StructuralWhy = append(sum.StructuralWhy, "replace:"+rc.Address)
+		case "forget":
+			sum.Forget++
+			sum.HasStructural = true
+			sum.StructuralWhy = append(sum.StructuralWhy, "forget:"+rc.Address)
+		}
+		sum.Changes = append(sum.Changes, ledger.RedactedChange{
+			Address: rc.Address,
+			Type:    rc.Type,
+			Actions: rc.Change.Actions,
+		})
+	}
+	return sum, nil
+}
+
+// ParseTofuApplyJSON parses line-delimited `tofu apply -json` events and extracts
+// every resource that succeeded or errored (guaranteeing provenance even on partial failure).
+func ParseTofuApplyJSON(r io.Reader) (applied []string, failed []string) {
+	seenOK := map[string]bool{}
+	seenErr := map[string]bool{}
+	sc := bufio.NewScanner(r)
+	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+	for sc.Scan() {
+		var ev struct {
+			Type string `json:"type"`
+			Hook struct {
+				Resource struct {
+					Addr string `json:"addr"`
+				} `json:"resource"`
+			} `json:"hook"`
+		}
+		if err := json.Unmarshal(sc.Bytes(), &ev); err != nil {
+			continue
+		}
+		addr := ev.Hook.Resource.Addr
+		if addr == "" {
+			continue
+		}
+		switch ev.Type {
+		case "apply_complete":
+			if !seenOK[addr] {
+				seenOK[addr] = true
+				applied = append(applied, addr)
+			}
+		case "apply_errored":
+			if !seenErr[addr] {
+				seenErr[addr] = true
+				failed = append(failed, addr)
+			}
+		}
+	}
+	return applied, failed
+}
+
+func (t *TofuAdapter) Plan(ctx context.Context, st config.StackConfig, opts PlanOptions) (*PlanArtifact, *PlanSummary, error) {
+	stackDir := filepath.Join(opts.WorkDir, st.Dir)
+	env := append(os.Environ(), mergeEnv(opts.Env)...)
+
+	if opts.MirrorDir != "" {
+		cliCfg := filepath.Join(opts.WorkDir, ".yuba-tofurc")
+		body := fmt.Sprintf("provider_installation {\n  filesystem_mirror {\n    path = %q\n  }\n}\n", opts.MirrorDir)
+		if err := os.WriteFile(cliCfg, []byte(body), 0o600); err != nil {
+			return nil, nil, err
+		}
+		env = append(env, "TF_CLI_CONFIG_FILE="+cliCfg)
+	}
+
+	ver, _ := t.Version(ctx, opts.Env)
+
+	planDir, err := os.MkdirTemp("", "yuba-plan-*")
+	if err != nil {
+		return nil, nil, err
+	}
+	planFile := filepath.Join(planDir, "plan.bin")
+
+	var (
+		targeted    bool
+		targetAddrs []string
+	)
+
+	// Optional 2-phase fast plan: -refresh=false -> extract targets -> refreshed targeted plan.
+	if opts.Fast && opts.Mode != ModeReconcile {
+		p1File := filepath.Join(planDir, "phase1.bin")
+		cmd1 := exec.CommandContext(ctx, "tofu", "plan", "-refresh=false", "-input=false", "-out="+p1File)
+		cmd1.Dir = stackDir
+		cmd1.Env = env
+		if err := cmd1.Run(); err == nil {
+			show1 := exec.CommandContext(ctx, "tofu", "show", "-json", p1File)
+			show1.Dir = stackDir
+			show1.Env = env
+			if raw1, serr := show1.Output(); serr == nil {
+				if sum1, perr := ParseTofuPlanJSON(raw1); perr == nil && len(sum1.Changes) > 0 && !sum1.HasStructural {
+					for _, ch := range sum1.Changes {
+						targetAddrs = append(targetAddrs, ch.Address)
+					}
+					targetFile := filepath.Join(planDir, "targets.txt")
+					if werr := os.WriteFile(targetFile, []byte(strings.Join(targetAddrs, "\n")+"\n"), 0o600); werr == nil {
+						targeted = true
+						args := []string{"plan", "-input=false", "-target-file=" + targetFile, "-out=" + planFile}
+						cmd2 := exec.CommandContext(ctx, "tofu", args...)
+						cmd2.Dir = stackDir
+						cmd2.Env = env
+						cmd2.Stdout = opts.Out
+						cmd2.Stderr = opts.Out
+						if err := cmd2.Run(); err != nil {
+							return nil, nil, fmt.Errorf("tofu targeted plan: %w", err)
+						}
+					}
+				}
+			}
+		}
+	}
+
+	if !targeted {
+		cmd := exec.CommandContext(ctx, "tofu", "plan", "-input=false", "-out="+planFile)
+		cmd.Dir = stackDir
+		cmd.Env = env
+		cmd.Stdout = opts.Out
+		cmd.Stderr = opts.Out
+		if err := cmd.Run(); err != nil {
+			return nil, nil, fmt.Errorf("tofu plan: %w", err)
+		}
+	}
+
+	// Hash plan.bin for TOCTOU-free approval binding.
+	planBytes, err := os.ReadFile(planFile)
+	if err != nil {
+		return nil, nil, err
+	}
+	h := sha256.Sum256(planBytes)
+	planSHA := hex.EncodeToString(h[:])
+
+	// Parse redacted summary from `tofu show -json plan.bin`.
+	showCmd := exec.CommandContext(ctx, "tofu", "show", "-json", planFile)
+	showCmd.Dir = stackDir
+	showCmd.Env = env
+	rawJSON, err := showCmd.Output()
+	if err != nil {
+		return nil, nil, fmt.Errorf("tofu show -json: %w", err)
+	}
+	sum, err := ParseTofuPlanJSON(rawJSON)
+	if err != nil {
+		return nil, nil, err
+	}
+	sum.PlanSHA256 = planSHA
+
+	return &PlanArtifact{
+		Path:            planFile,
+		SHA256:          planSHA,
+		EngineVersion:   ver,
+		Targeted:        targeted,
+		TargetAddresses: targetAddrs,
+	}, sum, nil
+}
+
+func (t *TofuAdapter) Apply(ctx context.Context, st config.StackConfig, art *PlanArtifact, opts ApplyOptions) (*ApplyResult, error) {
+	stackDir := filepath.Join(opts.WorkDir, st.Dir)
+	cmd := exec.CommandContext(ctx, "tofu", "apply", "-input=false", "-json", art.Path)
+	cmd.Dir = stackDir
+	cmd.Env = append(os.Environ(), mergeEnv(opts.Env)...)
+
+	var buf bytes.Buffer
+	if opts.Out != nil {
+		cmd.Stdout = io.MultiWriter(&buf, opts.Out)
+		cmd.Stderr = opts.Out
+	} else {
+		cmd.Stdout = &buf
+	}
+
+	runErr := cmd.Run()
+	applied, failed := ParseTofuApplyJSON(&buf)
+	return &ApplyResult{
+		AppliedAddrs: applied,
+		FailedAddrs:  failed,
+		Err:          runErr,
+	}, runErr
+}

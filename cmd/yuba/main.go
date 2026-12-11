@@ -1,0 +1,531 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"syscall"
+	"text/tabwriter"
+	"time"
+
+	"github.com/shedrachokonofua/yuba/internal/config"
+	"github.com/shedrachokonofua/yuba/internal/creds"
+	"github.com/shedrachokonofua/yuba/internal/engine"
+	"github.com/shedrachokonofua/yuba/internal/gitx"
+	"github.com/shedrachokonofua/yuba/internal/ledger"
+	"github.com/shedrachokonofua/yuba/internal/mcp"
+	"github.com/shedrachokonofua/yuba/internal/orchestrator"
+	"github.com/shedrachokonofua/yuba/internal/runner"
+	"github.com/spf13/cobra"
+)
+
+var version = "dev"
+
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	if err := newRootCmd().ExecuteContext(ctx); err != nil {
+		fmt.Fprintf(os.Stderr, "yuba: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func newRootCmd() *cobra.Command {
+	var profileFlag string
+
+	root := &cobra.Command{
+		Use:           "yuba",
+		Short:         "The thin, multiplayer skin on top of OpenTofu, NixOS, and Ansible",
+		SilenceUsage:  true,
+		SilenceErrors: true,
+	}
+	root.PersistentFlags().StringVar(&profileFlag, "profile", "", "profile overlay from yuba.yml")
+
+	loadAll := func(ctx context.Context) (*config.Config, ledger.Store, *gitx.Repo, error) {
+		cwd, err := os.Getwd()
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		cfgPath, err := config.Discover(cwd)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		cfg, err := config.Load(cfgPath, profileFlag)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		store, err := ledger.NewS3Store(ctx, cfg.Ledger, cfg.RepoID)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		return cfg, store, gitx.Open(cfg.RepoRoot), nil
+	}
+
+	// yuba init
+	root.AddCommand(&cobra.Command{
+		Use:   "init",
+		Short: "Scaffold a starter yuba.yml in the current directory",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			dst := config.DefaultConfigFile
+			if _, err := os.Stat(dst); err == nil {
+				return fmt.Errorf("%s already exists", dst)
+			}
+			starter := `# yaml-language-server: $schema=https://raw.githubusercontent.com/shedrachokonofua/yuba/main/schemas/yuba.schema.json
+version: 1
+repo_id: my-infra
+
+ledger:
+  backend: s3
+  bucket: ${YUBA_LEDGER_BUCKET}
+  prefix: yuba/
+
+git:
+  remote: origin
+  mainline: main
+  wip:
+    ref_prefix: refs/yuba/wip/
+    ttl: 24h
+    scan: [gitleaks, protect, --staged, --redact]
+
+stacks:
+  main:
+    engine: tofu
+    dir: tofu
+    watch: ["tofu/**"]
+    run: local
+    gate:
+      allow_replace: ["terraform_data", "null_resource"]
+`
+			if err := os.WriteFile(dst, []byte(starter), 0o644); err != nil {
+				return err
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "✓ created %s — next: run `yuba doctor`\n", dst)
+			return nil
+		},
+	})
+
+	// yuba doctor
+	root.AddCommand(&cobra.Command{
+		Use:   "doctor",
+		Short: "Verify S3 CAS (412 probe), config validity, and OpenTofu lockfile platforms",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			cfg, store, _, err := loadAll(cmd.Context())
+			if err != nil {
+				return err
+			}
+			out := cmd.OutOrStdout()
+			fmt.Fprintf(out, "✓ config valid (%s · repo_id=%s · %d stack(s))\n", cfg.ConfigPath, cfg.RepoID, len(cfg.Stacks))
+			if err := store.ProbeCAS(cmd.Context()); err != nil {
+				return fmt.Errorf("S3 CAS probe failed: %w", err)
+			}
+			fmt.Fprintf(out, "✓ S3 conditional writes verified (If-None-Match & If-Match returned 412)\n")
+			for _, name := range cfg.StackNames() {
+				st := cfg.Stacks[name]
+				if st.Engine == "tofu" {
+					lockPath := filepath.Join(cfg.RepoRoot, st.Dir, ".terraform.lock.hcl")
+					if _, err := os.Stat(lockPath); err != nil {
+						fmt.Fprintf(out, "⚠ stack %s: missing %s (commit multi-platform lockfile: `tofu providers lock -platform=linux_amd64 -platform=darwin_arm64`)\n", name, lockPath)
+					} else {
+						fmt.Fprintf(out, "✓ stack %s: lockfile present\n", name)
+					}
+				}
+			}
+			return nil
+		},
+	})
+
+	// yuba plan [stack...]
+	{
+		var fast, local, remote, ignoreTTL bool
+		c := &cobra.Command{
+			Use:   "plan [stack...]",
+			Short: "Preview redacted diff, provenance, and revert/WIP warnings",
+			RunE: func(cmd *cobra.Command, args []string) error {
+				cfg, store, repo, err := loadAll(cmd.Context())
+				if err != nil {
+					return err
+				}
+				orch := &orchestrator.Orchestrator{Cfg: cfg, Store: store, Repo: repo}
+				return orch.RunStacks(cmd.Context(), args, orchestrator.Options{
+					Mode: engine.ModePlan, Fast: fast, ForceLocal: local, ForceRemote: remote,
+					IgnoreTTL: ignoreTTL, Out: cmd.OutOrStdout(), In: cmd.InOrStdin(),
+				})
+			},
+		}
+		c.Flags().BoolVar(&fast, "fast", false, "2-phase targeted plan (-refresh=false -> -target-file)")
+		c.Flags().BoolVar(&local, "local", false, "run locally (ignore configured remote runner)")
+		c.Flags().BoolVar(&remote, "remote", false, "require remote runner execution")
+		c.Flags().BoolVar(&ignoreTTL, "ignore-ttl", false, "bypass credential TTL check")
+		root.AddCommand(c)
+	}
+
+	// yuba apply [stack...]
+	{
+		var fast, local, remote, take, ignoreTTL, yes bool
+		var allowAddrs, ackRevert []string
+		c := &cobra.Command{
+			Use:   "apply [stack...]",
+			Short: "Apply safely in patch mode (blocks delete/replace unless --allow)",
+			RunE: func(cmd *cobra.Command, args []string) error {
+				cfg, store, repo, err := loadAll(cmd.Context())
+				if err != nil {
+					return err
+				}
+				orch := &orchestrator.Orchestrator{Cfg: cfg, Store: store, Repo: repo}
+				return orch.RunStacks(cmd.Context(), args, orchestrator.Options{
+					Mode: engine.ModePatch, Fast: fast, ForceLocal: local, ForceRemote: remote,
+					AllowAddrs: allowAddrs, AckRevert: ackRevert, TakeWIP: take, IgnoreTTL: ignoreTTL,
+					AutoApprove: yes, Out: cmd.OutOrStdout(), In: cmd.InOrStdin(),
+				})
+			},
+		}
+		c.Flags().BoolVar(&fast, "fast", false, "2-phase targeted plan (-refresh=false -> -target-file)")
+		c.Flags().BoolVar(&local, "local", false, "run locally (break-glass)")
+		c.Flags().BoolVar(&remote, "remote", false, "require remote runner execution")
+		c.Flags().StringSliceVar(&allowAddrs, "allow", nil, "explicitly allow delete/replace on resource address")
+		c.Flags().StringSliceVar(&ackRevert, "ack-revert", nil, "explicitly acknowledge reverting mainline changes")
+		c.Flags().BoolVar(&take, "take", false, "take over an active WIP lease")
+		c.Flags().BoolVar(&ignoreTTL, "ignore-ttl", false, "bypass credential TTL check")
+		c.Flags().BoolVar(&yes, "yes", false, "auto-approve without interactive prompt")
+		root.AddCommand(c)
+	}
+
+	// yuba reconcile [stack...]
+	{
+		var local, remote, ignoreTTL, yes bool
+		c := &cobra.Command{
+			Use:   "reconcile [stack...]",
+			Short: "Full-parity converge from clean detached origin/main (allows deletes, clears WIP)",
+			RunE: func(cmd *cobra.Command, args []string) error {
+				cfg, store, repo, err := loadAll(cmd.Context())
+				if err != nil {
+					return err
+				}
+				orch := &orchestrator.Orchestrator{Cfg: cfg, Store: store, Repo: repo}
+				return orch.RunStacks(cmd.Context(), args, orchestrator.Options{
+					Mode: engine.ModeReconcile, ForceLocal: local, ForceRemote: remote,
+					IgnoreTTL: ignoreTTL, AutoApprove: yes, Out: cmd.OutOrStdout(), In: cmd.InOrStdin(),
+				})
+			},
+		}
+		c.Flags().BoolVar(&local, "local", false, "run locally")
+		c.Flags().BoolVar(&remote, "remote", false, "require remote runner")
+		c.Flags().BoolVar(&ignoreTTL, "ignore-ttl", false, "bypass credential TTL check")
+		c.Flags().BoolVar(&yes, "yes", false, "auto-approve")
+		root.AddCommand(c)
+	}
+
+	// yuba status
+	root.AddCommand(&cobra.Command{
+		Use:   "status",
+		Short: "Overview of all stacks, mainline SHAs, active leases, WIP, and drift",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			cfg, store, _, err := loadAll(cmd.Context())
+			if err != nil {
+				return err
+			}
+			tw := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 2, 2, ' ', 0)
+			fmt.Fprintln(tw, "STACK\tENGINE\tMAINLINE\tAPPLIED\tLEASE\tWIP / DEBT")
+			for _, name := range cfg.StackNames() {
+				st := cfg.Stacks[name]
+				head, _, err := store.GetHead(cmd.Context(), name)
+				if errors.Is(err, ledger.ErrNotFound) {
+					head = &ledger.Head{}
+				} else if err != nil {
+					return err
+				}
+				leaseStr := "-"
+				if l, _, lerr := store.GetLease(cmd.Context(), name); lerr == nil && time.Now().UTC().Before(l.ExpiresAt) {
+					leaseStr = fmt.Sprintf("%s/%s (#%d)", l.Holder.Host, l.Holder.Worktree, l.Fence)
+				}
+				wipStr := "clean"
+				if head.WIP != nil {
+					wipStr = fmt.Sprintf("WIP %s/%s (%s)", head.WIP.Holder.Host, head.WIP.Holder.Worktree, time.Since(head.WIP.Since).Round(time.Minute))
+				} else if head.Targeted {
+					wipStr = "targeted (run reconcile)"
+				}
+				fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n",
+					name, st.Engine, short(head.LastMainlineSHA), short(head.LastAppliedSHA), leaseStr, wipStr)
+			}
+			return tw.Flush()
+		},
+	})
+
+	// yuba resume [stack]
+	root.AddCommand(&cobra.Command{
+		Use:   "resume [stack]",
+		Short: "Fetch an active WIP snapshot ref from the canonical remote onto this machine",
+		Args:  cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			cfg, store, repo, err := loadAll(cmd.Context())
+			if err != nil {
+				return err
+			}
+			stackName := cfg.StackNames()[0]
+			if len(args) == 1 {
+				stackName = args[0]
+			}
+			head, _, err := store.GetHead(cmd.Context(), stackName)
+			if err != nil {
+				return err
+			}
+			if head.WIP == nil {
+				return fmt.Errorf("stack %q has no active WIP snapshot", stackName)
+			}
+			sha, err := repo.FetchWIPRef(cmd.Context(), cfg.Git.Remote, head.WIP.SnapshotRef)
+			if err != nil {
+				return err
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "✓ fetched %s -> %s (by %s/%s)\n  Inspect with: git checkout -b wip-%s %s\n",
+				head.WIP.SnapshotRef, short(sha), head.WIP.Holder.Host, head.WIP.Holder.Worktree, stackName, short(sha))
+			return nil
+		},
+	})
+
+	// yuba wip drop [stack]
+	wipCmd := &cobra.Command{Use: "wip", Short: "Manage active WIP leases"}
+	wipCmd.AddCommand(&cobra.Command{
+		Use:   "drop <stack>",
+		Short: "Clear a stale WIP lease and remove its hidden remote ref",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			cfg, store, repo, err := loadAll(cmd.Context())
+			if err != nil {
+				return err
+			}
+			stackName := args[0]
+			var ref string
+			_, _, err = ledger.WriteHeadFenced(cmd.Context(), store, stackName, 0, func(h *ledger.Head) error {
+				if h.WIP != nil {
+					ref = h.WIP.SnapshotRef
+					h.WIP = nil
+				}
+				return nil
+			})
+			if err != nil {
+				return err
+			}
+			if ref != "" {
+				_ = repo.DeleteRemoteRef(cmd.Context(), cfg.Git.Remote, ref)
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "✓ cleared WIP lease for %s\n", stackName)
+			return nil
+		},
+	})
+	root.AddCommand(wipCmd)
+
+	// yuba runs [list|tail|approve|cancel]
+	runsCmd := &cobra.Command{Use: "runs", Short: "Inspect, re-attach to, approve, or cancel runs"}
+	runsCmd.AddCommand(&cobra.Command{
+		Use:   "list <stack>",
+		Short: "List recent immutable run records from the S3 ledger",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			_, store, _, err := loadAll(cmd.Context())
+			if err != nil {
+				return err
+			}
+			recs, err := store.ListRuns(cmd.Context(), args[0], 20)
+			if err != nil {
+				return err
+			}
+			tw := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 2, 2, ' ', 0)
+			fmt.Fprintln(tw, "RUN\tMODE\tSTATUS\tSHA\tACTOR\tFINISHED")
+			for _, r := range recs {
+				fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s/%s\t%s\n",
+					r.RunID, r.Mode, r.Status, short(r.BaseSHA), r.Actor.Host, r.Actor.Worktree, r.FinishedAt.Format(time.RFC3339))
+			}
+			return tw.Flush()
+		},
+	})
+	runsCmd.AddCommand(&cobra.Command{
+		Use:   "tail <run-id>",
+		Short: "Re-attach byte-exact to a live remote run from any laptop",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			cfg, _, _, err := loadAll(cmd.Context())
+			if err != nil {
+				return err
+			}
+			rc, ok := cfg.Runners[cfg.Defaults.Runner]
+			if !ok {
+				return fmt.Errorf("no default remote runner configured")
+			}
+			client := &runner.SSHClient{Target: rc}
+			st, err := client.Tail(cmd.Context(), args[0], 0, cmd.OutOrStdout(), nil)
+			if err != nil {
+				return err
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "\nrun %s: %s\n", st.RunID, st.State)
+			return nil
+		},
+	})
+	{
+		var force, kill bool
+		cancelCmd := &cobra.Command{
+			Use:   "cancel <run-id>",
+			Short: "Gracefully cancel a live remote run (SIGINT x1, --force SIGINT x2, --kill stop unit)",
+			Args:  cobra.ExactArgs(1),
+			RunE: func(cmd *cobra.Command, args []string) error {
+				cfg, _, _, err := loadAll(cmd.Context())
+				if err != nil {
+					return err
+				}
+				rc, ok := cfg.Runners[cfg.Defaults.Runner]
+				if !ok {
+					return fmt.Errorf("no default remote runner configured")
+				}
+				mode := "graceful"
+				if kill {
+					mode = "kill"
+				} else if force {
+					mode = "force"
+				}
+				st, err := (&runner.SSHClient{Target: rc}).Cancel(cmd.Context(), args[0], mode)
+				if err != nil {
+					return err
+				}
+				fmt.Fprintf(cmd.OutOrStdout(), "run %s: %s\n", st.RunID, st.State)
+				return nil
+			},
+		}
+		cancelCmd.Flags().BoolVar(&force, "force", false, "send second SIGINT")
+		cancelCmd.Flags().BoolVar(&kill, "kill", false, "stop systemd unit immediately")
+		runsCmd.AddCommand(cancelCmd)
+	}
+	{
+		var planSHA, stackName string
+		appCmd := &cobra.Command{
+			Use:   "approve <run-id>",
+			Short: "Approve a remote AWAITING run from any laptop (mints apply creds now)",
+			Args:  cobra.ExactArgs(1),
+			RunE: func(cmd *cobra.Command, args []string) error {
+				cfg, _, repo, err := loadAll(cmd.Context())
+				if err != nil {
+					return err
+				}
+				rc, ok := cfg.Runners[cfg.Defaults.Runner]
+				if !ok {
+					return fmt.Errorf("no default remote runner configured")
+				}
+				st, ok := cfg.Stacks[stackName]
+				if !ok {
+					return fmt.Errorf("specify --stack for credential lookup")
+				}
+				applyCreds, err := creds.Resolve(cmd.Context(), cfg, st.Credentials.Apply, creds.Request{
+					Phase: "apply", Stack: stackName, Context: "remote", RepoDir: cfg.RepoRoot,
+				}, st.ParsedMaxDuration(cfg.Defaults.ParsedMaxDuration()), false)
+				if err != nil {
+					return err
+				}
+				res, err := (&runner.SSHClient{Target: rc}).Approve(cmd.Context(), runner.ApproveMsg{
+					RunID: args[0], PlanSHA256: planSHA, Actor: orchestrator.CurrentActor(repo), ApplyCreds: applyCreds,
+				})
+				if err != nil {
+					return err
+				}
+				fmt.Fprintf(cmd.OutOrStdout(), "✓ approved %s -> %s\n", res.RunID, res.State)
+				return nil
+			},
+		}
+		appCmd.Flags().StringVar(&planSHA, "plan-sha", "", "expected sha256(plan.bin)")
+		appCmd.Flags().StringVar(&stackName, "stack", "", "stack name")
+		_ = appCmd.MarkFlagRequired("plan-sha")
+		_ = appCmd.MarkFlagRequired("stack")
+		runsCmd.AddCommand(appCmd)
+	}
+	root.AddCommand(runsCmd)
+
+	// yuba ledger repair <stack>
+	ledgerCmd := &cobra.Command{Use: "ledger", Short: "Ledger maintenance commands"}
+	ledgerCmd.AddCommand(&cobra.Command{
+		Use:   "repair <stack>",
+		Short: "Resync ledger pointers after a break-glass raw tofu apply",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			_, store, repo, err := loadAll(cmd.Context())
+			if err != nil {
+				return err
+			}
+			sha, err := repo.HeadSHA(cmd.Context())
+			if err != nil {
+				return err
+			}
+			_, _, err = ledger.WriteHeadFenced(cmd.Context(), store, args[0], 0, func(h *ledger.Head) error {
+				h.LastMainlineSHA = sha
+				h.LastAppliedSHA = sha
+				h.Intent = nil
+				return nil
+			})
+			if err != nil {
+				return err
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "✓ repaired ledger for %s at %s\n", args[0], short(sha))
+			return nil
+		},
+	})
+	root.AddCommand(ledgerCmd)
+
+	// yuba mcp (strictly read-only MCP server over stdio)
+	root.AddCommand(&cobra.Command{
+		Use:   "mcp",
+		Short: "Start the strictly read-only MCP server over stdio for AI agents",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			cfg, store, repo, err := loadAll(cmd.Context())
+			if err != nil {
+				return err
+			}
+			srv := &mcp.Server{Cfg: cfg, Store: store, Repo: repo}
+			return srv.Serve(cmd.Context(), cmd.InOrStdin(), cmd.OutOrStdout())
+		},
+	})
+
+	// yuba runner [ssh|supervise]
+	runnerCmd := &cobra.Command{Use: "runner", Short: "Remote runner subcommands (used by sshd ForceCommand & systemd)"}
+	runnerCmd.AddCommand(&cobra.Command{
+		Use:   "ssh",
+		Short: "ForceCommand SSH bridge for remote runner",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return runner.ServeSSHBridge(cmd.Context(), cmd.InOrStdin(), cmd.OutOrStdout())
+		},
+	})
+	runnerCmd.AddCommand(&cobra.Command{
+		Use:   "supervise <run-id>",
+		Short: "Run supervisor inside yuba-run@<id>.service",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			runID := args[0]
+			sockPath := filepath.Join("/run/yuba-run", runID, "control.sock")
+			logPath := filepath.Join("/run/yuba/runs", runID, "output.log")
+			exec := &runner.RealExecutor{MirrorDir: "/var/cache/yuba/providers"}
+			sup := runner.NewSupervisor(runID, sockPath, logPath, exec)
+			return sup.Serve(cmd.Context())
+		},
+	})
+	root.AddCommand(runnerCmd)
+
+	// yuba version
+	root.AddCommand(&cobra.Command{
+		Use:   "version",
+		Short: "Print yuba version",
+		Run: func(cmd *cobra.Command, args []string) {
+			fmt.Fprintf(cmd.OutOrStdout(), "yuba %s\n", version)
+		},
+	})
+
+	return root
+}
+
+func short(s string) string {
+	if s == "" {
+		return "-"
+	}
+	if len(s) > 8 {
+		return s[:8]
+	}
+	return s
+}
