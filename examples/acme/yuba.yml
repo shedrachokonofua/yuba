@@ -1,0 +1,102 @@
+# yaml-language-server: $schema=../../schemas/yuba.schema.json
+version: 1
+repo_id: acme-infra
+
+ledger:
+  backend: s3
+  bucket: ${YUBA_LEDGER_BUCKET}
+  region: us-east-1
+  prefix: yuba/
+  sse_kms_key_id: ${YUBA_LEDGER_KMS_KEY}
+
+git:
+  remote: origin
+  mainline: main
+  wip:
+    ref_prefix: refs/yuba/wip/
+    ttl: 24h
+    scan: [gitleaks, protect, --staged, --redact]
+
+credentials:
+  aws-ro:
+    builtin: aws-sso
+    profile: acme-readonly
+  aws-rw:
+    builtin: aws-sso
+    profile: acme-admin
+  vault:
+    helper: [scripts/yuba-cred-vault]
+  ssh:
+    builtin: ssh-ephemeral
+    sign: [step, ssh, certificate, --no-agent, --not-after=20m]
+
+runners:
+  lab:
+    ssh: yuba@runner.acme.internal
+    toolchain:
+      nix: ".#infra"
+
+defaults:
+  runner: lab
+  approval_ttl: 15m
+  approval: require_tty
+
+profiles:
+  ci:
+    match_env: [GITLAB_CI, GITHUB_ACTIONS]
+    runner: local
+    approval: auto
+    credentials:
+      aws-ro:
+        builtin: aws-oidc
+        role_arn: ${CI_AWS_PLAN_ROLE}
+      aws-rw:
+        builtin: aws-oidc
+        role_arn: ${CI_AWS_APPLY_ROLE}
+
+stacks:
+  core:
+    engine: tofu
+    dir: tofu/core
+    watch: ["tofu/core/**", "config/network.yml"]
+    credentials:
+      plan: [aws-ro, vault]
+      apply: [aws-rw, vault]
+    run: local
+    max_duration: 45m
+    gate:
+      allow_replace: ["terraform_data", "null_resource"]
+      protect: ["module.runner.*"]
+    hooks:
+      post_apply:
+        - on: client
+          run: [scripts/sync-outputs.sh]
+
+  apps:
+    engine: tofu
+    dir: tofu/apps
+    depends_on: [core]
+    watch: ["tofu/apps/**"]
+    inputs:
+      - path: ../acme-charts
+        require_clean: true
+    credentials:
+      plan: [aws-ro, vault]
+      apply: [aws-rw, vault]
+    max_duration: 30m
+
+  edge-hosts:
+    engine: nixos
+    flake: ".#nixosConfigurations"
+    targets: ["edge-01", "edge-02"]
+    watch: ["nix/**"]
+    credentials:
+      apply: [ssh]
+
+  routers:
+    engine: ansible
+    playbook: ansible/playbooks/routers.yml
+    inventory: ansible/inventory/hosts.yml
+    watch: ["ansible/**"]
+    credentials:
+      apply: [ssh, vault]

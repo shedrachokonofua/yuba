@@ -1,0 +1,20 @@
+# Go build & test artifacts
+/yuba
+/bin/
+*.test
+*.out
+coverage.txt
+
+# Editor / OS
+.DS_Store
+.idea/
+.vscode/
+*.swp
+
+# Nix / direnv
+result
+result-*
+.direnv/
+
+# Local yuba scratch
+.yuba/

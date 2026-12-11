@@ -1,0 +1,219 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/shedrachokonofua/yuba/main/schemas/yuba.schema.json",
+  "title": "yuba configuration",
+  "description": "Configuration schema for yuba (yuba.yml).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "repo_id", "ledger", "stacks"],
+  "properties": {
+    "version": {
+      "type": "integer",
+      "const": 1
+    },
+    "repo_id": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$",
+      "description": "Namespace for this repository in the shared ledger bucket."
+    },
+    "ledger": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["backend", "bucket"],
+      "properties": {
+        "backend": { "type": "string", "enum": ["s3"] },
+        "bucket": { "type": "string", "minLength": 1 },
+        "region": { "type": "string" },
+        "endpoint": { "type": "string" },
+        "prefix": { "type": "string", "default": "yuba/" },
+        "sse_kms_key_id": { "type": "string" },
+        "lease_ttl": { "type": "string", "default": "2m" }
+      }
+    },
+    "git": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "remote": { "type": "string", "default": "origin" },
+        "mainline": { "type": "string", "default": "main" },
+        "wip": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "ref_prefix": { "type": "string", "default": "refs/yuba/wip/" },
+            "ttl": { "type": "string", "default": "24h" },
+            "scan": {
+              "type": "array",
+              "items": { "type": "string" },
+              "description": "Argv array for heuristic secret scanning before pushing a WIP snapshot."
+            }
+          }
+        }
+      }
+    },
+    "credentials": {
+      "type": "object",
+      "additionalProperties": { "$ref": "#/$defs/credential" }
+    },
+    "runners": {
+      "type": "object",
+      "additionalProperties": { "$ref": "#/$defs/runner" }
+    },
+    "defaults": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "runner": { "type": "string" },
+        "approval_ttl": { "type": "string", "default": "15m" },
+        "approval": { "type": "string", "enum": ["require_tty", "prompt", "auto"] },
+        "max_duration": { "type": "string", "default": "30m" }
+      }
+    },
+    "profiles": {
+      "type": "object",
+      "additionalProperties": { "$ref": "#/$defs/profile" }
+    },
+    "stacks": {
+      "type": "object",
+      "minProperties": 1,
+      "additionalProperties": { "$ref": "#/$defs/stack" }
+    }
+  },
+  "$defs": {
+    "credential": {
+      "type": "object",
+      "additionalProperties": false,
+      "oneOf": [
+        { "required": ["helper"] },
+        { "required": ["builtin"] }
+      ],
+      "properties": {
+        "helper": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string" }
+        },
+        "builtin": {
+          "type": "string",
+          "enum": ["aws-sso", "aws-oidc", "vault-token", "gcloud", "ssh-ephemeral"]
+        },
+        "profile": { "type": "string" },
+        "role_arn": { "type": "string" },
+        "sign": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      }
+    },
+    "runner": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["ssh"],
+      "properties": {
+        "ssh": { "type": "string", "minLength": 1 },
+        "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+        "toolchain": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "nix": { "type": "string" },
+            "mise": { "type": "boolean" },
+            "path": { "type": "string" }
+          }
+        }
+      }
+    },
+    "profile": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "match_env": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "runner": { "type": "string" },
+        "approval": { "type": "string", "enum": ["require_tty", "prompt", "auto"] },
+        "credentials": {
+          "type": "object",
+          "additionalProperties": { "$ref": "#/$defs/credential" }
+        }
+      }
+    },
+    "hook": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["on", "run"],
+      "properties": {
+        "on": { "type": "string", "enum": ["client", "runner"] },
+        "run": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string" }
+        }
+      }
+    },
+    "stack": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["engine"],
+      "properties": {
+        "engine": { "type": "string", "enum": ["tofu", "nixos", "ansible"] },
+        "dir": { "type": "string" },
+        "flake": { "type": "string" },
+        "targets": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "playbook": { "type": "string" },
+        "inventory": { "type": "string" },
+        "depends_on": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "watch": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "inputs": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["path"],
+            "properties": {
+              "path": { "type": "string" },
+              "require_clean": { "type": "boolean", "default": true }
+            }
+          }
+        },
+        "credentials": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "plan": { "type": "array", "items": { "type": "string" } },
+            "apply": { "type": "array", "items": { "type": "string" } }
+          }
+        },
+        "run": { "type": "string", "enum": ["local", "remote", "default"] },
+        "runner": { "type": "string" },
+        "max_duration": { "type": "string" },
+        "gate": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "allow_replace": { "type": "array", "items": { "type": "string" } },
+            "protect": { "type": "array", "items": { "type": "string" } }
+          }
+        },
+        "hooks": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "pre_plan": { "type": "array", "items": { "$ref": "#/$defs/hook" } },
+            "post_apply": { "type": "array", "items": { "$ref": "#/$defs/hook" } }
+          }
+        }
+      }
+    }
+  }
+}

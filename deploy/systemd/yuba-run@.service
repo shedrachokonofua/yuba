@@ -1,0 +1,45 @@
+[Unit]
+Description=yuba isolated infrastructure run %i
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# Signal READY=1 only after control.sock is listening (eliminates startup race).
+Type=notify
+ExecStart=/usr/bin/yuba runner supervise %i
+
+# Distinct UID per concurrent run so runs cannot read each other's creds or tmpfs.
+# Keep run IDs short so User=yuba-%i stays within Linux's 31-char username limit.
+DynamicUser=yes
+User=yuba-%i
+
+# Ephemeral runtime dir (control.sock + scratch) removed automatically on exit.
+RuntimeDirectory=yuba-run/%i
+RuntimeDirectoryMode=0700
+
+# Isolated non-swapped tmpfs for plan.bin, TF_DATA_DIR, and materialized file creds.
+# Note: `noswap` requires Linux kernel >= 6.4. On older kernels, remove `,noswap`
+# and ensure encrypted swap or zram is configured on the host.
+PrivateTmp=yes
+TemporaryFileSystem=/tmp:noswap,mode=1777
+
+ProtectSystem=strict
+ProtectHome=yes
+ProtectProc=invisible
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+LimitCORE=0
+
+# Byte-exact ANSI output opened by PID 1 on tmpfs (never written to persistent disk,
+# never truncated by journald, outlives SSH disconnects for `yuba runs tail`).
+StandardInput=null
+StandardOutput=append:/run/yuba/runs/%i/output.log
+StandardError=inherit
+
+# Graceful cancellation: supervisor sends SIGINT to OpenTofu; KillMode=mixed ensures
+# SIGKILL only reaches remaining child processes after TimeoutStopSec.
+KillMode=mixed
+SendSIGHUP=no
+TimeoutStopSec=45min
+RuntimeMaxSec=4h
+MemoryMax=4G
