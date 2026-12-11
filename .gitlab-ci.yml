@@ -1,0 +1,52 @@
+stages:
+  - check
+  - test
+  - build
+
+workflow:
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+    - if: '$CI_COMMIT_TAG'
+
+variables:
+  GOTOOLCHAIN: "auto"
+
+go-vet:
+  stage: check
+  image: golang:1.24-bookworm
+  script:
+    - go vet ./...
+    - |
+      unformatted="$(gofmt -l .)"
+      if [ -n "$unformatted" ]; then
+        echo "Unformatted Go files:"
+        echo "$unformatted"
+        exit 1
+      fi
+
+go-test:
+  stage: test
+  image: golang:1.24-bookworm
+  script:
+    - go test -race -v ./...
+
+go-cross-build:
+  stage: build
+  image: golang:1.24-bookworm
+  script:
+    - CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o /tmp/yuba-linux-amd64 ./cmd/yuba
+    - CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -o /tmp/yuba-linux-arm64 ./cmd/yuba
+    - CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -o /tmp/yuba-darwin-arm64 ./cmd/yuba
+    - ls -lh /tmp/yuba-*
+
+nix-build:
+  stage: build
+  image: nixos/nix:2.21.2
+  variables:
+    NIX_CONFIG: |
+      experimental-features = nix-command flakes
+      sandbox = false
+      filter-syscalls = false
+  script:
+    - nix build --no-link --print-out-paths

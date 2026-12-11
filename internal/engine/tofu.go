@@ -140,6 +140,39 @@ func ParseTofuApplyJSON(r io.Reader) (applied []string, failed []string) {
 	return applied, failed
 }
 
+func runTofuShowJSON(ctx context.Context, stackDir string, env []string, planFile string) ([]byte, string, error) {
+	cmd := exec.CommandContext(ctx, "tofu", "show", "-json", planFile)
+	cmd.Dir = stackDir
+	cmd.Env = env
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		se := strings.TrimSpace(stderr.String())
+		if se != "" {
+			return nil, se, fmt.Errorf("tofu show -json: %w: %s", err, se)
+		}
+		return nil, "", fmt.Errorf("tofu show -json: %w", err)
+	}
+	return stdout.Bytes(), strings.TrimSpace(stderr.String()), nil
+}
+
+// isUntargetedSchemaMismatch detects OpenTofu's known failure when `tofu show -json`
+// tries to marshal a targeted plan whose untargeted prior_state entries still have an
+// older provider schema version (since -target skips upgrading untargeted state).
+func isUntargetedSchemaMismatch(stderr string) bool {
+	return strings.Contains(stderr, "schema version") && strings.Contains(stderr, "does not match version")
+}
+
+func hashFileSHA256(path string) (string, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	h := sha256.Sum256(b)
+	return hex.EncodeToString(h[:]), nil
+}
+
 func (t *TofuAdapter) Plan(ctx context.Context, st config.StackConfig, opts PlanOptions) (*PlanArtifact, *PlanSummary, error) {
 	stackDir := filepath.Join(opts.WorkDir, st.Dir)
 	env := append(os.Environ(), mergeEnv(opts.Env)...)
@@ -161,6 +194,18 @@ func (t *TofuAdapter) Plan(ctx context.Context, st config.StackConfig, opts Plan
 	}
 	planFile := filepath.Join(planDir, "plan.bin")
 
+	runFullPlan := func() error {
+		cmd := exec.CommandContext(ctx, "tofu", "plan", "-input=false", "-out="+planFile)
+		cmd.Dir = stackDir
+		cmd.Env = env
+		cmd.Stdout = opts.Out
+		cmd.Stderr = opts.Out
+		if err := cmd.Run(); err != nil {
+			return fmt.Errorf("tofu plan: %w", err)
+		}
+		return nil
+	}
+
 	var (
 		targeted    bool
 		targetAddrs []string
@@ -173,10 +218,7 @@ func (t *TofuAdapter) Plan(ctx context.Context, st config.StackConfig, opts Plan
 		cmd1.Dir = stackDir
 		cmd1.Env = env
 		if err := cmd1.Run(); err == nil {
-			show1 := exec.CommandContext(ctx, "tofu", "show", "-json", p1File)
-			show1.Dir = stackDir
-			show1.Env = env
-			if raw1, serr := show1.Output(); serr == nil {
+			if raw1, _, serr := runTofuShowJSON(ctx, stackDir, env, p1File); serr == nil {
 				if sum1, perr := ParseTofuPlanJSON(raw1); perr == nil && len(sum1.Changes) > 0 && !sum1.HasStructural {
 					for _, ch := range sum1.Changes {
 						targetAddrs = append(targetAddrs, ch.Address)
@@ -200,31 +242,32 @@ func (t *TofuAdapter) Plan(ctx context.Context, st config.StackConfig, opts Plan
 	}
 
 	if !targeted {
-		cmd := exec.CommandContext(ctx, "tofu", "plan", "-input=false", "-out="+planFile)
-		cmd.Dir = stackDir
-		cmd.Env = env
-		cmd.Stdout = opts.Out
-		cmd.Stderr = opts.Out
-		if err := cmd.Run(); err != nil {
-			return nil, nil, fmt.Errorf("tofu plan: %w", err)
+		if err := runFullPlan(); err != nil {
+			return nil, nil, err
 		}
 	}
 
-	// Hash plan.bin for TOCTOU-free approval binding.
-	planBytes, err := os.ReadFile(planFile)
+	// Parse redacted summary from `tofu show -json plan.bin`.
+	rawJSON, showStderr, err := runTofuShowJSON(ctx, stackDir, env, planFile)
+	if err != nil && targeted && isUntargetedSchemaMismatch(showStderr) {
+		if opts.Out != nil {
+			fmt.Fprintf(opts.Out, "⚠ --fast targeted plan hit provider schema version mismatch in untargeted state (%s); falling back to full plan\n", showStderr)
+		}
+		targeted = false
+		targetAddrs = nil
+		if ferr := runFullPlan(); ferr != nil {
+			return nil, nil, ferr
+		}
+		rawJSON, _, err = runTofuShowJSON(ctx, stackDir, env, planFile)
+	}
 	if err != nil {
 		return nil, nil, err
 	}
-	h := sha256.Sum256(planBytes)
-	planSHA := hex.EncodeToString(h[:])
 
-	// Parse redacted summary from `tofu show -json plan.bin`.
-	showCmd := exec.CommandContext(ctx, "tofu", "show", "-json", planFile)
-	showCmd.Dir = stackDir
-	showCmd.Env = env
-	rawJSON, err := showCmd.Output()
+	// Hash plan.bin for TOCTOU-free approval binding.
+	planSHA, err := hashFileSHA256(planFile)
 	if err != nil {
-		return nil, nil, fmt.Errorf("tofu show -json: %w", err)
+		return nil, nil, err
 	}
 	sum, err := ParseTofuPlanJSON(rawJSON)
 	if err != nil {

@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+jobs:
+  go:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+      - name: Vet & format check
+        run: |
+          go vet ./...
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "Unformatted Go files:"
+            echo "$unformatted"
+            exit 1
+          fi
+      - name: Test with race detector
+        run: go test -race -v ./...
+      - name: Cross-compile static binaries
+        run: |
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o /tmp/yuba-linux-amd64 ./cmd/yuba
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -o /tmp/yuba-linux-arm64 ./cmd/yuba
+          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -o /tmp/yuba-darwin-arm64 ./cmd/yuba
+
+  nix:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: DeterminateSystems/nix-installer-action@main
+      - name: Nix build
+        run: nix build --no-link --print-out-paths
