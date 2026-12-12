@@ -197,7 +197,11 @@ func (s *Server) callTool(ctx context.Context, name string, args map[string]any)
 			stCfg := s.Cfg.Stacks[stName]
 			drift := false
 			if stCfg.StateKey != "" && head.StateFingerprint != "" {
-				if liveFP, ferr := s.Store.HeadObjectFingerprint(ctx, stCfg.StateBucket, stCfg.StateKey); ferr == nil && liveFP != "" && liveFP != head.StateFingerprint {
+				sb := stCfg.StateBucket
+				if sb == "" {
+					sb = s.Cfg.Ledger.Bucket
+				}
+				if liveFP, ferr := s.Store.HeadObjectFingerprint(ctx, sb, stCfg.StateKey); ferr == nil && liveFP != "" && liveFP != head.StateFingerprint {
 					drift = true
 				}
 			}

@@ -52,9 +52,15 @@ func (e *RealExecutor) RunPlan(ctx context.Context, req *SubmitMsg, out io.Write
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	if req.Ledger != nil {
+		cfg.Ledger = *req.Ledger
+	}
 	st, ok := cfg.Stacks[req.Stack]
 	if !ok {
 		return nil, nil, nil, fmt.Errorf("unknown stack %q", req.Stack)
+	}
+	if len(req.BackendConfig) > 0 {
+		st.BackendConfig = req.BackendConfig
 	}
 	if st.Run == "local" {
 		return nil, nil, nil, fmt.Errorf("stack %q is marked run: local; refusing remote execution", req.Stack)
@@ -103,12 +109,19 @@ func (e *RealExecutor) RunPlan(ctx context.Context, req *SubmitMsg, out io.Write
 		go e.heartbeatLease(hbCtx, req.Stack, cfg.Ledger.ParsedLeaseTTL())
 	}
 
+	mirrorDir := ""
+	if e.MirrorDir != "" {
+		if entries, derr := os.ReadDir(e.MirrorDir); derr == nil && len(entries) > 0 {
+			mirrorDir = e.MirrorDir
+		}
+	}
+
 	art, sum, err := adp.Plan(ctx, st, engine.PlanOptions{
 		WorkDir:   wd,
 		Env:       credEnv,
 		Fast:      req.Fast,
 		Mode:      req.Mode,
-		MirrorDir: e.MirrorDir,
+		MirrorDir: mirrorDir,
 		Tracker:   e.Tracker,
 		Out:       out,
 	})
@@ -185,6 +198,16 @@ func (e *RealExecutor) RunApply(ctx context.Context, req *SubmitMsg, art *engine
 		errStr = applyErr.Error()
 	}
 	if e.store != nil && e.lease != nil {
+		var newStateFP string
+		if e.stack.StateKey != "" {
+			sb := e.stack.StateBucket
+			if sb == "" {
+				sb = e.cfg.Ledger.Bucket
+			}
+			if fp, ferr := e.store.HeadObjectFingerprint(ctx, sb, e.stack.StateKey); ferr == nil {
+				newStateFP = fp
+			}
+		}
 		rec := &ledger.RunRecord{
 			RunID:         req.RunID,
 			RepoID:        e.cfg.RepoID,
@@ -212,10 +235,17 @@ func (e *RealExecutor) RunApply(ctx context.Context, req *SubmitMsg, art *engine
 		_ = e.store.PutRunRecord(ctx, req.Stack, rec)
 		_, _, _ = ledger.WriteHeadFenced(ctx, e.store, req.Stack, e.lease.Fence, func(h *ledger.Head) error {
 			h.Intent = nil
+			h.Engine = e.stack.Engine
+			if art.EngineVersion != "" {
+				h.EngineVersion = art.EngineVersion
+			}
 			h.LastRunID = req.RunID
 			h.LastAppliedSHA = req.BaseSHA
 			h.LastAppliedBy = &req.Actor
 			h.LastAppliedAt = &finishedAt
+			if newStateFP != "" {
+				h.StateFingerprint = newStateFP
+			}
 			if !req.WIP && applyErr == nil {
 				h.LastMainlineSHA = req.BaseSHA
 			}

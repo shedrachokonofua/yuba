@@ -67,7 +67,7 @@ func NewSupervisor(runID, socketPath, logPath string, exec PlanExecutor) *Superv
 // Serve binds control.sock, sends sd_notify READY=1 if NOTIFY_SOCKET is set,
 // and serves control frames until the run reaches a terminal state and ctx ends.
 func (s *Supervisor) Serve(ctx context.Context) error {
-	if err := os.MkdirAll(filepath.Dir(s.SocketPath), 0o700); err != nil {
+	if err := os.MkdirAll(filepath.Dir(s.SocketPath), 0o750); err != nil {
 		return err
 	}
 	if err := os.MkdirAll(filepath.Dir(s.LogPath), 0o750); err != nil {

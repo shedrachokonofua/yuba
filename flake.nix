@@ -14,7 +14,7 @@
       packages = forAllSystems (pkgs: {
         default = pkgs.buildGoModule {
           pname = "yuba";
-          version = "0.2.0";
+          version = "0.2.1";
           src = self;
           vendorHash = "sha256-hypmFw3CLUaQ0eGHMUWU62yCYo58CV9YN2p3MtQzuxk=";
           env.CGO_ENABLED = "0";

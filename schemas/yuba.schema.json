@@ -161,6 +161,10 @@
         "dir": { "type": "string" },
         "state_bucket": { "type": "string" },
         "state_key": { "type": "string" },
+        "backend_config": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        },
         "flake": { "type": "string" },
         "targets": {
           "type": "array",

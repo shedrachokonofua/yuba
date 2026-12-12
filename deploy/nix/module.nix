@@ -21,7 +21,19 @@ in
     authorizedKeys = lib.mkOption {
       type = lib.types.listOf lib.types.str;
       default = [ ];
-      description = "SSH public keys or CA principals authorized for the yuba user.";
+      description = "SSH public keys authorized for the yuba user.";
+    };
+
+    authorizedPrincipals = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [ ];
+      description = "Optional SSH CA principals written to /etc/ssh/auth_principals/<user> when using TrustedUserCAKeys.";
+    };
+
+    extraPackages = lib.mkOption {
+      type = lib.types.listOf lib.types.package;
+      default = [ ];
+      description = "Extra packages added to the PATH of yuba-run@.service (git, opentofu, coreutils, openssh are always included).";
     };
 
     memoryMax = lib.mkOption {
@@ -58,10 +70,16 @@ in
     };
     users.groups.${cfg.user} = { };
 
+    environment.etc = lib.mkIf (cfg.authorizedPrincipals != [ ]) {
+      "ssh/auth_principals/${cfg.user}".text =
+        lib.concatStringsSep "\n" cfg.authorizedPrincipals + "\n";
+    };
+
     services.openssh = {
       enable = true;
       settings.ExposeAuthInfo = true;
-      extraConfig = ''
+      # Always place Match blocks after global sshd_config directives (e.g. TrustedUserCAKeys).
+      extraConfig = lib.mkAfter ''
         Match User ${cfg.user}
           ForceCommand ${cfg.package}/bin/yuba runner ssh
           AllowTcpForwarding no
@@ -85,7 +103,7 @@ in
 
     systemd.tmpfiles.rules = [
       "d /run/yuba 0750 root ${cfg.user} -"
-      "d /run/yuba/runs 0750 root ${cfg.user} -"
+      "d /run/yuba/runs 0770 root ${cfg.user} -"
       "d /var/cache/yuba/providers 0755 root root -"
     ];
 
@@ -93,13 +111,24 @@ in
       description = "yuba isolated infrastructure run %i";
       after = [ "network-online.target" ];
       wants = [ "network-online.target" ];
+      path = [
+        pkgs.coreutils
+        pkgs.git
+        pkgs.openssh
+        cfg.opentofuPackage
+      ] ++ cfg.extraPackages;
+      environment = {
+        YUBA_BRIDGE_USER = cfg.user;
+      };
       serviceConfig = {
         Type = "notify";
         ExecStart = "${cfg.package}/bin/yuba runner supervise %i";
         DynamicUser = true;
         User = "yuba-%i";
+        Group = cfg.user;
         RuntimeDirectory = "yuba-run/%i";
-        RuntimeDirectoryMode = "0700";
+        RuntimeDirectoryMode = "0750";
+        ReadWritePaths = [ "/run/yuba/runs" ];
         PrivateTmp = true;
         TemporaryFileSystem = "/tmp:noswap,mode=1777";
         ProtectSystem = "strict";
@@ -109,8 +138,8 @@ in
         CapabilityBoundingSet = "";
         LimitCORE = 0;
         StandardInput = "null";
-        StandardOutput = "append:/run/yuba/runs/%i/output.log";
-        StandardError = "inherit";
+        StandardOutput = "journal";
+        StandardError = "journal";
         KillMode = "mixed";
         SendSIGHUP = false;
         TimeoutStopSec = "45min";

@@ -4,9 +4,22 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"os"
 	"sync"
 )
+
+// syncWriter serializes concurrent stdout/stderr writes from os/exec into a single io.Writer.
+type syncWriter struct {
+	mu sync.Mutex
+	w  io.Writer
+}
+
+func (s *syncWriter) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.w.Write(p)
+}
 
 // ProcessTracker holds the currently running child process so the supervisor can send
 // graceful SIGINT (x1 / x2) without killing the whole systemd cgroup at once.

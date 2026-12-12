@@ -98,6 +98,10 @@ func TestFastPlanSchemaMismatchFallsBackToFullPlanAndSurfacesStderr(t *testing.T
 set -eu
 cmd="$1"; shift
 case "$cmd" in
+  init)
+    mkdir -p .terraform
+    echo "$@" > .terraform/init-args.txt
+    ;;
   version)
     echo '{"terraform_version":"1.11.0"}'
     ;;
@@ -139,7 +143,14 @@ esac
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
 	adp := &TofuAdapter{}
-	st := config.StackConfig{Engine: "tofu", Dir: "stack"}
+	st := config.StackConfig{
+		Engine: "tofu",
+		Dir:    "stack",
+		BackendConfig: map[string]string{
+			"bucket": "test-bucket",
+			"key":    "stack.tfstate",
+		},
+	}
 
 	// Case 1: Untargeted schema mismatch on targeted plan -> graceful fallback to full plan.
 	var outBuf bytes.Buffer
@@ -151,6 +162,13 @@ esac
 	})
 	if err != nil {
 		t.Fatalf("expected graceful fallback to full plan, got error: %v", err)
+	}
+	initArgsRaw, err := os.ReadFile(filepath.Join(stackDir, ".terraform", "init-args.txt"))
+	if err != nil {
+		t.Fatalf("expected auto tofu init to run: %v", err)
+	}
+	if !strings.Contains(string(initArgsRaw), "-backend-config=bucket=test-bucket -backend-config=key=stack.tfstate") {
+		t.Fatalf("unexpected auto-init args: %q", string(initArgsRaw))
 	}
 	if art.Targeted {
 		t.Fatalf("expected art.Targeted=false after fallback, got true")
@@ -172,5 +190,27 @@ esac
 	})
 	if err == nil || !strings.Contains(err.Error(), "synthetic fatal show error: corrupt binary") {
 		t.Fatalf("expected surfaced tofu stderr in error, got: %v", err)
+	}
+}
+
+func TestEphemeralPlanEncryptionEnv(t *testing.T) {
+	hcl1, err := EphemeralPlanEncryptionEnv()
+	if err != nil {
+		t.Fatalf("EphemeralPlanEncryptionEnv: %v", err)
+	}
+	hcl2, err := EphemeralPlanEncryptionEnv()
+	if err != nil {
+		t.Fatalf("EphemeralPlanEncryptionEnv (2nd): %v", err)
+	}
+	if hcl1 == hcl2 {
+		t.Fatalf("expected unique random passphrases per call")
+	}
+	for _, want := range []string{`key_provider "pbkdf2" "yuba_ephemeral"`, `method "aes_gcm" "yuba_plan"`, `plan {`} {
+		if !strings.Contains(hcl1, want) {
+			t.Fatalf("expected %q in TF_ENCRYPTION HCL:\n%s", want, hcl1)
+		}
+	}
+	if strings.Contains(hcl1, "state {") {
+		t.Fatalf("TF_ENCRYPTION must not override state encryption:\n%s", hcl1)
 	}
 }

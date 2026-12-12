@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"github.com/shedrachokonofua/yuba/internal/config"
@@ -186,6 +187,32 @@ func (t *TofuAdapter) Plan(ctx context.Context, st config.StackConfig, opts Plan
 		env = append(env, "TF_CLI_CONFIG_FILE="+cliCfg)
 	}
 
+	// Auto-initialize fresh checkouts / remote runner sandboxes where .terraform/ is absent.
+	if _, serr := os.Stat(filepath.Join(stackDir, ".terraform")); os.IsNotExist(serr) {
+		initArgs := []string{"init", "-input=false"}
+		if len(st.BackendConfig) > 0 {
+			keys := make([]string, 0, len(st.BackendConfig))
+			for k := range st.BackendConfig {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			for _, k := range keys {
+				initArgs = append(initArgs, fmt.Sprintf("-backend-config=%s=%s", k, st.BackendConfig[k]))
+			}
+		}
+		initCmd := exec.CommandContext(ctx, "tofu", initArgs...)
+		initCmd.Dir = stackDir
+		initCmd.Env = env
+		if opts.Out != nil {
+			sw := &syncWriter{w: opts.Out}
+			initCmd.Stdout = sw
+			initCmd.Stderr = sw
+		}
+		if err := initCmd.Run(); err != nil {
+			return nil, nil, fmt.Errorf("tofu init: %w", err)
+		}
+	}
+
 	ver, _ := t.Version(ctx, opts.Env)
 
 	planDir, err := os.MkdirTemp("", "yuba-plan-*")
@@ -292,8 +319,9 @@ func (t *TofuAdapter) Apply(ctx context.Context, st config.StackConfig, art *Pla
 
 	var buf bytes.Buffer
 	if opts.Out != nil {
-		cmd.Stdout = io.MultiWriter(&buf, opts.Out)
-		cmd.Stderr = opts.Out
+		sw := &syncWriter{w: opts.Out}
+		cmd.Stdout = io.MultiWriter(&buf, sw)
+		cmd.Stderr = sw
 	} else {
 		cmd.Stdout = &buf
 	}

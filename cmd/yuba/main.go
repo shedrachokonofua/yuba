@@ -244,7 +244,11 @@ stacks:
 				}
 				wipStr := "clean"
 				if st.StateKey != "" && head.StateFingerprint != "" {
-					if liveFP, ferr := store.HeadObjectFingerprint(cmd.Context(), st.StateBucket, st.StateKey); ferr == nil && liveFP != "" && liveFP != head.StateFingerprint {
+					sb := st.StateBucket
+					if sb == "" {
+						sb = cfg.Ledger.Bucket
+					}
+					if liveFP, ferr := store.HeadObjectFingerprint(cmd.Context(), sb, st.StateKey); ferr == nil && liveFP != "" && liveFP != head.StateFingerprint {
 						wipStr = "DRIFT ⚠ (state moved outside yuba)"
 					}
 				}
@@ -496,7 +500,11 @@ stacks:
 			}
 			var liveFP string
 			if st, ok := cfg.Stacks[args[0]]; ok && st.StateKey != "" {
-				liveFP, _ = store.HeadObjectFingerprint(cmd.Context(), st.StateBucket, st.StateKey)
+				sb := st.StateBucket
+				if sb == "" {
+					sb = cfg.Ledger.Bucket
+				}
+				liveFP, _ = store.HeadObjectFingerprint(cmd.Context(), sb, st.StateKey)
 			}
 			_, _, err = ledger.WriteHeadFenced(cmd.Context(), store, args[0], 0, func(h *ledger.Head) error {
 				h.LastMainlineSHA = sha

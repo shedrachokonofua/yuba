@@ -170,23 +170,24 @@ type GateConfig struct {
 }
 
 type StackConfig struct {
-	Engine      string      `yaml:"engine"` // tofu | nixos | ansible
-	Dir         string      `yaml:"dir"`
-	StateBucket string      `yaml:"state_bucket"`
-	StateKey    string      `yaml:"state_key"`
-	Flake       string      `yaml:"flake"`
-	Targets     []string    `yaml:"targets"`
-	Playbook    string      `yaml:"playbook"`
-	Inventory   string      `yaml:"inventory"`
-	DependsOn   []string    `yaml:"depends_on"`
-	Watch       []string    `yaml:"watch"`
-	Inputs      []InputRepo `yaml:"inputs"`
-	Credentials StackCreds  `yaml:"credentials"`
-	Run         string      `yaml:"run"` // local | remote | default
-	Runner      string      `yaml:"runner"`
-	MaxDuration string      `yaml:"max_duration"`
-	Gate        GateConfig  `yaml:"gate"`
-	Hooks       HooksConfig `yaml:"hooks"`
+	Engine        string            `yaml:"engine"` // tofu | nixos | ansible
+	Dir           string            `yaml:"dir"`
+	StateBucket   string            `yaml:"state_bucket"`
+	StateKey      string            `yaml:"state_key"`
+	BackendConfig map[string]string `yaml:"backend_config"`
+	Flake         string            `yaml:"flake"`
+	Targets       []string          `yaml:"targets"`
+	Playbook      string            `yaml:"playbook"`
+	Inventory     string            `yaml:"inventory"`
+	DependsOn     []string          `yaml:"depends_on"`
+	Watch         []string          `yaml:"watch"`
+	Inputs        []InputRepo       `yaml:"inputs"`
+	Credentials   StackCreds        `yaml:"credentials"`
+	Run           string            `yaml:"run"` // local | remote | default
+	Runner        string            `yaml:"runner"`
+	MaxDuration   string            `yaml:"max_duration"`
+	Gate          GateConfig        `yaml:"gate"`
+	Hooks         HooksConfig       `yaml:"hooks"`
 }
 
 func (s StackConfig) ParsedMaxDuration(def time.Duration) time.Duration {

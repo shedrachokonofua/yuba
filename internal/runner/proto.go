@@ -7,6 +7,7 @@ import (
 	"io"
 	"time"
 
+	"github.com/shedrachokonofua/yuba/internal/config"
 	"github.com/shedrachokonofua/yuba/internal/creds"
 	"github.com/shedrachokonofua/yuba/internal/engine"
 	"github.com/shedrachokonofua/yuba/internal/ledger"
@@ -37,19 +38,21 @@ type HelloMsg struct {
 }
 
 type SubmitMsg struct {
-	RunID       string         `json:"run_id"`
-	RepoID      string         `json:"repo_id"`
-	Stack       string         `json:"stack"`
-	Mode        engine.Mode    `json:"mode"`
-	Fast        bool           `json:"fast"`
-	BaseSHA     string         `json:"base_sha"`
-	TreeID      string         `json:"tree_id,omitempty"`
-	WIP         bool           `json:"wip,omitempty"`
-	Actor       ledger.Actor   `json:"actor"`
-	PlanCreds   *creds.Payload `json:"plan_creds,omitempty"`
-	BundleTar   []byte         `json:"bundle_tar"`
-	ApprovalTTL time.Duration  `json:"approval_ttl"`
-	AllowAddrs  []string       `json:"allow_addrs,omitempty"`
+	RunID         string               `json:"run_id"`
+	RepoID        string               `json:"repo_id"`
+	Stack         string               `json:"stack"`
+	Mode          engine.Mode          `json:"mode"`
+	Fast          bool                 `json:"fast"`
+	BaseSHA       string               `json:"base_sha"`
+	TreeID        string               `json:"tree_id,omitempty"`
+	WIP           bool                 `json:"wip,omitempty"`
+	Actor         ledger.Actor         `json:"actor"`
+	PlanCreds     *creds.Payload       `json:"plan_creds,omitempty"`
+	BundleTar     []byte               `json:"bundle_tar"`
+	ApprovalTTL   time.Duration        `json:"approval_ttl"`
+	AllowAddrs    []string             `json:"allow_addrs,omitempty"`
+	Ledger        *config.LedgerConfig `json:"ledger,omitempty"`
+	BackendConfig map[string]string    `json:"backend_config,omitempty"`
 }
 
 type AttachMsg struct {

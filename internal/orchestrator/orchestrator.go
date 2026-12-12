@@ -147,8 +147,12 @@ func (o *Orchestrator) runOneStack(ctx context.Context, stackName string, opts O
 		return err
 	}
 
+	stateBucket := st.StateBucket
+	if stateBucket == "" {
+		stateBucket = o.Cfg.Ledger.Bucket
+	}
 	if st.StateKey != "" && head.StateFingerprint != "" {
-		if liveFP, ferr := o.Store.HeadObjectFingerprint(ctx, st.StateBucket, st.StateKey); ferr == nil && liveFP != "" && liveFP != head.StateFingerprint {
+		if liveFP, ferr := o.Store.HeadObjectFingerprint(ctx, stateBucket, st.StateKey); ferr == nil && liveFP != "" && liveFP != head.StateFingerprint {
 			fmt.Fprintf(opts.Out, "⚠ out-of-band drift: state moved outside yuba (%s -> %s); run `yuba ledger repair %s` after reviewing\n",
 				head.StateFingerprint, liveFP, stackName)
 		}
@@ -367,7 +371,11 @@ func (o *Orchestrator) runLocal(
 
 	var newStateFP string
 	if st.StateKey != "" {
-		if fp, ferr := o.Store.HeadObjectFingerprint(ctx, st.StateBucket, st.StateKey); ferr == nil {
+		sb := st.StateBucket
+		if sb == "" {
+			sb = o.Cfg.Ledger.Bucket
+		}
+		if fp, ferr := o.Store.HeadObjectFingerprint(ctx, sb, st.StateKey); ferr == nil {
 			newStateFP = fp
 		}
 	}
@@ -505,18 +513,20 @@ func (o *Orchestrator) runRemote(
 
 	client := &runner.SSHClient{Target: rc}
 	_, err = client.Submit(ctx, runner.SubmitMsg{
-		RunID:       runID,
-		RepoID:      o.Cfg.RepoID,
-		Stack:       stackName,
-		Mode:        opts.Mode,
-		Fast:        opts.Fast,
-		BaseSHA:     headSHA,
-		WIP:         isWIP,
-		Actor:       actor,
-		PlanCreds:   planCreds,
-		BundleTar:   bundleTar,
-		ApprovalTTL: o.Cfg.Defaults.ParsedApprovalTTL(),
-		AllowAddrs:  opts.AllowAddrs,
+		RunID:         runID,
+		RepoID:        o.Cfg.RepoID,
+		Stack:         stackName,
+		Mode:          opts.Mode,
+		Fast:          opts.Fast,
+		BaseSHA:       headSHA,
+		WIP:           isWIP,
+		Actor:         actor,
+		PlanCreds:     planCreds,
+		BundleTar:     bundleTar,
+		ApprovalTTL:   o.Cfg.Defaults.ParsedApprovalTTL(),
+		AllowAddrs:    opts.AllowAddrs,
+		Ledger:        &o.Cfg.Ledger,
+		BackendConfig: st.BackendConfig,
 	})
 	if err != nil {
 		return err
