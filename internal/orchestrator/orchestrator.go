@@ -569,7 +569,7 @@ func (o *Orchestrator) runRemote(
 		return err
 	}
 	fmt.Fprintf(opts.Out, "✓ approved remote run %s (safe to disconnect; re-attach with `yuba runs tail %s`)\n", runID, runID)
-	finalSt, err := client.Tail(ctx, runID, 0, opts.Out, nil)
+	finalSt, err := client.Tail(ctx, runID, stMsg.LogOffset, opts.Out, nil)
 	if err != nil {
 		return err
 	}

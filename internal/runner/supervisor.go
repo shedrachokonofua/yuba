@@ -84,20 +84,38 @@ func (s *Supervisor) Serve(ctx context.Context) error {
 	// Notify systemd that control.sock is listening (Type=notify -> zero startup race).
 	sdNotifyReady()
 
+	serveCtx, cancelServe := context.WithCancel(ctx)
+	defer cancelServe()
+
+	// Exit cleanly shortly after the run reaches a terminal state so systemd reaps yuba-run@<id>.service.
 	go func() {
-		<-ctx.Done()
+		select {
+		case <-s.doneCh:
+			t := time.NewTimer(30 * time.Second)
+			defer t.Stop()
+			select {
+			case <-t.C:
+				cancelServe()
+			case <-serveCtx.Done():
+			}
+		case <-serveCtx.Done():
+		}
+	}()
+
+	go func() {
+		<-serveCtx.Done()
 		_ = ln.Close()
 	}()
 
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
-			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
+			if serveCtx.Err() != nil || errors.Is(err, net.ErrClosed) {
 				return nil
 			}
 			return err
 		}
-		go s.handleConn(ctx, conn)
+		go s.handleConn(serveCtx, conn)
 	}
 }
 
@@ -386,7 +404,14 @@ func (s *Supervisor) streamLog(ctx context.Context, conn net.Conn, offset int64)
 			sentSummary = true
 		}
 
+		if st.State == StateAwaiting {
+			st.LogOffset = pos
+			_ = WriteFrame(conn, FrameStatus, st)
+			return
+		}
+
 		if st.State.IsTerminal() {
+			st.LogOffset = pos
 			_ = WriteFrame(conn, FrameOutput, OutputMsg{RunID: s.RunID, Offset: pos, EOF: true})
 			_ = WriteFrame(conn, FrameStatus, st)
 			return

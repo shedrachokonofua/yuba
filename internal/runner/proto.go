@@ -95,6 +95,7 @@ type StatusMsg struct {
 	PlanSHA256 string              `json:"plan_sha256,omitempty"`
 	Summary    *engine.PlanSummary `json:"summary,omitempty"`
 	Error      string              `json:"error,omitempty"`
+	LogOffset  int64               `json:"log_offset,omitempty"`
 	StartedAt  time.Time           `json:"started_at"`
 	UpdatedAt  time.Time           `json:"updated_at"`
 }

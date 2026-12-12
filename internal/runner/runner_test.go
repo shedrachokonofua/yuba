@@ -114,6 +114,29 @@ func TestSupervisorPhaseSplitCredsAndByteExactReconnect(t *testing.T) {
 	}
 	sup.mu.Unlock()
 
+	// 1b. Attach while AWAITING must return Summary + Status (with LogOffset) rather than hanging!
+	cAwait := dialSupervisor(t, sock)
+	defer cAwait.Close()
+	_ = WriteFrame(cAwait, FrameAttach, AttachMsg{RunID: "r_test1", Offset: 0})
+	var awaitSt StatusMsg
+	var gotSummary bool
+	for {
+		ft, fb, err := ReadFrame(cAwait)
+		if err != nil {
+			t.Fatalf("await attach read: %v", err)
+		}
+		if ft == FrameSummary {
+			gotSummary = true
+		}
+		if ft == FrameStatus {
+			_ = json.Unmarshal(fb, &awaitSt)
+			break
+		}
+	}
+	if !gotSummary || awaitSt.State != StateAwaiting || awaitSt.LogOffset != 12 {
+		t.Fatalf("expected Summary + AWAITING(LogOffset=12), got summary=%v st=%+v", gotSummary, awaitSt)
+	}
+
 	// 2. Wrong plan_sha MUST be rejected (TOCTOU guard).
 	_ = WriteFrame(c1, FrameApprove, ApproveMsg{
 		RunID:      "r_test1",
@@ -146,10 +169,10 @@ func TestSupervisorPhaseSplitCredsAndByteExactReconnect(t *testing.T) {
 		t.Fatalf("expected duplicate approval error citing alice@acme, got typ=%d body=%s", typ, string(body))
 	}
 
-	// 5. Simulate second laptop re-attaching byte-exact from offset 12 ("applying...\ndone!\n").
+	// 5. Simulate second laptop re-attaching byte-exact from awaitSt.LogOffset ("applying...\ndone!\n").
 	c2 := dialSupervisor(t, sock)
 	defer c2.Close()
-	_ = WriteFrame(c2, FrameAttach, AttachMsg{RunID: "r_test1", Offset: 12})
+	_ = WriteFrame(c2, FrameAttach, AttachMsg{RunID: "r_test1", Offset: awaitSt.LogOffset})
 	var got bytes.Buffer
 	for {
 		ft, fb, err := ReadFrame(c2)
