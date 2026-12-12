@@ -513,20 +513,72 @@ func (c *Config) ResolveOrder(selected []string) ([]string, error) {
 	return order, nil
 }
 
+// StackMatchesFile reports whether repo-relative file matches stackName's watch globs
+// (or its Dir/** when watch is unset, excluding files owned by a nested child stack Dir).
+func (c *Config) StackMatchesFile(stackName, file string) bool {
+	st, ok := c.Stacks[stackName]
+	if !ok {
+		return false
+	}
+	fileSlash := filepath.ToSlash(filepath.Clean(file))
+	if len(st.Watch) > 0 {
+		for _, pattern := range st.Watch {
+			if ok, err := doublestar.Match(pattern, fileSlash); err == nil && ok {
+				return true
+			}
+		}
+		return false
+	}
+	if st.Dir == "" {
+		return false
+	}
+	stDir := filepath.ToSlash(filepath.Clean(st.Dir))
+	if fileSlash != stDir && !strings.HasPrefix(fileSlash, stDir+"/") {
+		return false
+	}
+	// Exclude files that belong to a more specific nested stack directory.
+	for otherName, other := range c.Stacks {
+		if otherName == stackName || other.Dir == "" {
+			continue
+		}
+		otherDir := filepath.ToSlash(filepath.Clean(other.Dir))
+		if strings.HasPrefix(otherDir, stDir+"/") && (fileSlash == otherDir || strings.HasPrefix(fileSlash, otherDir+"/")) {
+			return false
+		}
+	}
+	return true
+}
+
+// StackMatchesAny reports whether any repo-relative path in files matches stackName.
+func (c *Config) StackMatchesAny(stackName string, files []string) bool {
+	for _, f := range files {
+		if c.StackMatchesFile(stackName, f) {
+			return true
+		}
+	}
+	return false
+}
+
 // DetectStacks infers stacks from cwd (if inside a stack dir) or changed repo-relative file paths.
 // If any changed file matches no stack's watch globs, all stacks are returned conservatively.
 func (c *Config) DetectStacks(cwd string, changedFiles []string) ([]string, error) {
 	if rel, err := filepath.Rel(c.RepoRoot, cwd); err == nil && rel != "." && !strings.HasPrefix(rel, "..") {
 		relSlash := filepath.ToSlash(rel)
+		bestName := ""
+		bestLen := -1
 		for _, name := range c.StackNames() {
 			st := c.Stacks[name]
 			if st.Dir == "" {
 				continue
 			}
 			stDir := filepath.ToSlash(filepath.Clean(st.Dir))
-			if relSlash == stDir || strings.HasPrefix(relSlash, stDir+"/") {
-				return []string{name}, nil
+			if (relSlash == stDir || strings.HasPrefix(relSlash, stDir+"/")) && len(stDir) > bestLen {
+				bestName = name
+				bestLen = len(stDir)
 			}
+		}
+		if bestName != "" {
+			return []string{bestName}, nil
 		}
 	}
 
@@ -536,20 +588,11 @@ func (c *Config) DetectStacks(cwd string, changedFiles []string) ([]string, erro
 
 	matched := map[string]bool{}
 	for _, file := range changedFiles {
-		fileSlash := filepath.ToSlash(filepath.Clean(file))
 		fileMatchedAny := false
 		for _, name := range c.StackNames() {
-			st := c.Stacks[name]
-			globs := st.Watch
-			if len(globs) == 0 && st.Dir != "" {
-				globs = []string{filepath.ToSlash(filepath.Clean(st.Dir)) + "/**"}
-			}
-			for _, pattern := range globs {
-				ok, err := doublestar.Match(pattern, fileSlash)
-				if err == nil && ok {
-					matched[name] = true
-					fileMatchedAny = true
-				}
+			if c.StackMatchesFile(name, file) {
+				matched[name] = true
+				fileMatchedAny = true
 			}
 		}
 		if !fileMatchedAny {

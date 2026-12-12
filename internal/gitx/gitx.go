@@ -88,6 +88,28 @@ func (r *Repo) RemoteHasCommit(ctx context.Context, remote, sha string) bool {
 	return false
 }
 
+// DiffFilesBetween returns repo-relative files changed between baseSHA and headSHA.
+// Returns an error if either commit is not present in the local git object store.
+func (r *Repo) DiffFilesBetween(ctx context.Context, baseSHA, headSHA string) ([]string, error) {
+	if baseSHA == "" || headSHA == "" {
+		return nil, fmt.Errorf("empty commit sha")
+	}
+	out, err := r.run(ctx, nil, "diff", "--name-only", baseSHA+".."+headSHA)
+	if err != nil {
+		return nil, err
+	}
+	if out == "" {
+		return nil, nil
+	}
+	var res []string
+	for _, f := range strings.Split(out, "\n") {
+		if f = strings.TrimSpace(f); f != "" {
+			res = append(res, f)
+		}
+	}
+	return res, nil
+}
+
 // ChangedFiles returns repo-relative files modified between baseSHA and the current working tree
 // (including untracked non-ignored files).
 func (r *Repo) ChangedFiles(ctx context.Context, baseSHA string) ([]string, error) {

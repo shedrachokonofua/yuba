@@ -165,3 +165,87 @@ esac
 		t.Fatalf("expected active WIP lease in ledger head, got: %+v err=%v", h, err)
 	}
 }
+
+func TestSelectChangedStacksAndSkipLocal(t *testing.T) {
+	ctx := context.Background()
+	work := t.TempDir()
+	gitCmd(t, work, "init", "-b", "main")
+	for _, p := range []string{"tofu/main.tf", "tofu/identity/a.tf", "tofu/apps/b.tf"} {
+		full := filepath.Join(work, p)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte("# v1\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	gitCmd(t, work, "add", ".")
+	gitCmd(t, work, "commit", "-m", "v1")
+	sha1 := gitCmd(t, work, "rev-parse", "HEAD")
+
+	// Commit 2 touches ONLY tofu/apps/b.tf and README.md.
+	if err := os.WriteFile(filepath.Join(work, "tofu/apps/b.tf"), []byte("# v2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(work, "README.md"), []byte("docs\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitCmd(t, work, "add", ".")
+	gitCmd(t, work, "commit", "-m", "v2 apps only")
+	sha2 := gitCmd(t, work, "rev-parse", "HEAD")
+
+	store := ledger.NewMemoryStore()
+	for _, s := range []string{"core", "identity", "apps"} {
+		if _, err := store.PutHeadCAS(ctx, s, &ledger.Head{
+			Stack:           s,
+			LastMainlineSHA: sha1,
+			LastAppliedSHA:  sha1,
+		}, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cfg := &config.Config{
+		Version:  1,
+		RepoID:   "acme",
+		RepoRoot: work,
+		Ledger:   config.LedgerConfig{Backend: "s3", Bucket: "b"},
+		Stacks: map[string]config.StackConfig{
+			"core":     {Engine: "tofu", Dir: "tofu", Run: "local"},
+			"identity": {Engine: "tofu", Dir: "tofu/identity"},
+			"apps":     {Engine: "tofu", Dir: "tofu/apps", DependsOn: []string{"identity", "core"}},
+		},
+	}
+	orch := &Orchestrator{Cfg: cfg, Store: store, Repo: gitx.Open(work)}
+
+	// With --skip-local and --changed: only "apps" should be selected (core skipped as local, identity unchanged).
+	var buf bytes.Buffer
+	got, err := orch.SelectChangedStacks(ctx, nil, true, &buf)
+	if err != nil {
+		t.Fatalf("SelectChangedStacks failed: %v", err)
+	}
+	if len(got) != 1 || got[0] != "apps" {
+		t.Fatalf("got %v, want [apps]\nlog:\n%s", got, buf.String())
+	}
+
+	// Mark apps as already applied at sha2 (e.g. applied from laptop before git push) -> nothing to do!
+	_, etag, err := store.GetHead(ctx, "apps")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.PutHeadCAS(ctx, "apps", &ledger.Head{
+		Stack:           "apps",
+		LastMainlineSHA: sha1,
+		LastAppliedSHA:  sha2,
+	}, etag); err != nil {
+		t.Fatal(err)
+	}
+	buf.Reset()
+	got, err = orch.SelectChangedStacks(ctx, nil, true, &buf)
+	if err != nil {
+		t.Fatalf("SelectChangedStacks (all applied) failed: %v", err)
+	}
+	if len(got) != 0 {
+		t.Fatalf("expected 0 stacks when apps already applied at HEAD, got %v\nlog:\n%s", got, buf.String())
+	}
+}

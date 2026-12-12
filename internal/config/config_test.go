@@ -118,3 +118,31 @@ stacks:
 		t.Fatal("expected cycle detection error")
 	}
 }
+
+func TestStackMatchesNestedDirs(t *testing.T) {
+	cfg := &Config{
+		RepoRoot: "/repo",
+		Stacks: map[string]StackConfig{
+			"core":     {Engine: "tofu", Dir: "tofu", Run: "local"},
+			"identity": {Engine: "tofu", Dir: "tofu/identity"},
+			"k8s-apps": {Engine: "tofu", Dir: "tofu/k8s-apps"},
+		},
+	}
+	if !cfg.StackMatchesFile("core", "tofu/main.tf") {
+		t.Fatal("expected core to match tofu/main.tf")
+	}
+	if cfg.StackMatchesFile("core", "tofu/k8s-apps/daimyo.tf") {
+		t.Fatal("expected core NOT to match nested stack file tofu/k8s-apps/daimyo.tf")
+	}
+	if !cfg.StackMatchesFile("k8s-apps", "tofu/k8s-apps/daimyo.tf") {
+		t.Fatal("expected k8s-apps to match tofu/k8s-apps/daimyo.tf")
+	}
+	if cfg.StackMatchesFile("identity", "tofu/k8s-apps/daimyo.tf") {
+		t.Fatal("expected identity NOT to match tofu/k8s-apps/daimyo.tf")
+	}
+	// cwd inside nested stack must resolve to most specific stack, not parent core.
+	got, err := cfg.DetectStacks("/repo/tofu/k8s-apps", nil)
+	if err != nil || !reflect.DeepEqual(got, []string{"k8s-apps"}) {
+		t.Fatalf("DetectStacks(nested cwd) = %v, %v; want [k8s-apps]", got, err)
+	}
+}

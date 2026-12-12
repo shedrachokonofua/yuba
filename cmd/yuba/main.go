@@ -165,7 +165,7 @@ stacks:
 
 	// yuba plan [stack...]
 	{
-		var fast, local, remote, ignoreTTL bool
+		var fast, local, remote, changed, skipLocal, ignoreTTL bool
 		c := &cobra.Command{
 			Use:   "plan [stack...]",
 			Short: "Preview redacted diff, provenance, and revert/WIP warnings",
@@ -177,6 +177,7 @@ stacks:
 				orch := &orchestrator.Orchestrator{Cfg: cfg, Store: store, Repo: repo}
 				return orch.RunStacks(cmd.Context(), args, orchestrator.Options{
 					Mode: engine.ModePlan, Fast: fast, ForceLocal: local, ForceRemote: remote,
+					Changed: changed, SkipLocal: skipLocal,
 					IgnoreTTL: ignoreTTL, Out: cmd.OutOrStdout(), In: cmd.InOrStdin(),
 				})
 			},
@@ -184,13 +185,15 @@ stacks:
 		c.Flags().BoolVar(&fast, "fast", false, "2-phase targeted plan (-refresh=false -> -target-file)")
 		c.Flags().BoolVar(&local, "local", false, "run locally (ignore configured remote runner)")
 		c.Flags().BoolVar(&remote, "remote", false, "require remote runner execution")
+		c.Flags().BoolVar(&changed, "changed", false, "only run stacks with changes since their ledger applied SHA")
+		c.Flags().BoolVar(&skipLocal, "skip-local", false, "skip stacks pinned to run: local")
 		c.Flags().BoolVar(&ignoreTTL, "ignore-ttl", false, "bypass credential TTL check")
 		root.AddCommand(c)
 	}
 
 	// yuba apply [stack...]
 	{
-		var fast, local, remote, take, ignoreTTL, yes bool
+		var fast, local, remote, changed, skipLocal, take, ignoreTTL, yes bool
 		var allowAddrs, ackRevert []string
 		c := &cobra.Command{
 			Use:   "apply [stack...]",
@@ -203,6 +206,7 @@ stacks:
 				orch := &orchestrator.Orchestrator{Cfg: cfg, Store: store, Repo: repo}
 				return orch.RunStacks(cmd.Context(), args, orchestrator.Options{
 					Mode: engine.ModePatch, Fast: fast, ForceLocal: local, ForceRemote: remote,
+					Changed: changed, SkipLocal: skipLocal,
 					AllowAddrs: allowAddrs, AckRevert: ackRevert, TakeWIP: take, IgnoreTTL: ignoreTTL,
 					AutoApprove: yes, Out: cmd.OutOrStdout(), In: cmd.InOrStdin(),
 				})
@@ -211,6 +215,8 @@ stacks:
 		c.Flags().BoolVar(&fast, "fast", false, "2-phase targeted plan (-refresh=false -> -target-file)")
 		c.Flags().BoolVar(&local, "local", false, "run locally (break-glass)")
 		c.Flags().BoolVar(&remote, "remote", false, "require remote runner execution")
+		c.Flags().BoolVar(&changed, "changed", false, "only run stacks with changes since their ledger applied SHA")
+		c.Flags().BoolVar(&skipLocal, "skip-local", false, "skip stacks pinned to run: local")
 		c.Flags().StringSliceVar(&allowAddrs, "allow", nil, "explicitly allow delete/replace on resource address")
 		c.Flags().StringSliceVar(&ackRevert, "ack-revert", nil, "explicitly acknowledge reverting mainline changes")
 		c.Flags().BoolVar(&take, "take", false, "take over an active WIP lease")
@@ -221,7 +227,7 @@ stacks:
 
 	// yuba reconcile [stack...]
 	{
-		var local, remote, ignoreTTL, yes bool
+		var local, remote, changed, skipLocal, ignoreTTL, yes bool
 		c := &cobra.Command{
 			Use:   "reconcile [stack...]",
 			Short: "Full-parity converge from clean detached origin/main (allows deletes, clears WIP)",
@@ -233,12 +239,15 @@ stacks:
 				orch := &orchestrator.Orchestrator{Cfg: cfg, Store: store, Repo: repo}
 				return orch.RunStacks(cmd.Context(), args, orchestrator.Options{
 					Mode: engine.ModeReconcile, ForceLocal: local, ForceRemote: remote,
+					Changed: changed, SkipLocal: skipLocal,
 					IgnoreTTL: ignoreTTL, AutoApprove: yes, Out: cmd.OutOrStdout(), In: cmd.InOrStdin(),
 				})
 			},
 		}
 		c.Flags().BoolVar(&local, "local", false, "run locally")
 		c.Flags().BoolVar(&remote, "remote", false, "require remote runner")
+		c.Flags().BoolVar(&changed, "changed", false, "only run stacks with changes since their ledger applied SHA")
+		c.Flags().BoolVar(&skipLocal, "skip-local", false, "skip stacks pinned to run: local")
 		c.Flags().BoolVar(&ignoreTTL, "ignore-ttl", false, "bypass credential TTL check")
 		c.Flags().BoolVar(&yes, "yes", false, "auto-approve")
 		root.AddCommand(c)

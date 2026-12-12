@@ -27,6 +27,8 @@ type Options struct {
 	Fast        bool
 	ForceLocal  bool
 	ForceRemote bool
+	Changed     bool
+	SkipLocal   bool
 	AllowAddrs  []string
 	AckRevert   []string
 	TakeWIP     bool
@@ -73,10 +75,15 @@ func CurrentActor(repo *gitx.Repo) ledger.Actor {
 // RunStacks executes plan / apply / reconcile across one or more stacks in DAG order.
 // Multi-stack runs interleave (plan A -> apply A -> plan B) and stop on first error.
 func (o *Orchestrator) RunStacks(ctx context.Context, stackArgs []string, opts Options) error {
+	if opts.Out == nil {
+		opts.Out = os.Stdout
+	}
 	cwd, _ := os.Getwd()
 	var targets []string
 	var err error
-	if len(stackArgs) > 0 {
+	if opts.Changed {
+		targets, err = o.SelectChangedStacks(ctx, stackArgs, opts.SkipLocal, opts.Out)
+	} else if len(stackArgs) > 0 {
 		targets, err = o.Cfg.ResolveOrder(stackArgs)
 	} else {
 		changed, _ := o.Repo.ChangedFiles(ctx, o.Cfg.Git.Remote+"/"+o.Cfg.Git.Mainline)
@@ -85,12 +92,121 @@ func (o *Orchestrator) RunStacks(ctx context.Context, stackArgs []string, opts O
 	if err != nil {
 		return err
 	}
+	if opts.SkipLocal && !opts.Changed {
+		filtered := targets[:0]
+		for _, name := range targets {
+			if o.Cfg.Stacks[name].Run == "local" {
+				fmt.Fprintf(opts.Out, "stack %s: skipped (run: local, --skip-local)\n", name)
+				continue
+			}
+			filtered = append(filtered, name)
+		}
+		targets = filtered
+	}
+	if len(targets) == 0 {
+		fmt.Fprintln(opts.Out, "yuba: all stacks up to date — nothing to do")
+		return nil
+	}
 	for _, stName := range targets {
 		if err := o.runOneStack(ctx, stName, opts); err != nil {
 			return fmt.Errorf("stack %s: %w", stName, err)
 		}
 	}
 	return nil
+}
+
+// SelectChangedStacks inspects each stack's S3 ledger head against HEAD (and working tree if dirty)
+// and returns only the stacks that need work, in topological DAG order.
+func (o *Orchestrator) SelectChangedStacks(ctx context.Context, stackArgs []string, skipLocal bool, out io.Writer) ([]string, error) {
+	if out == nil {
+		out = io.Discard
+	}
+	candidates := stackArgs
+	if len(candidates) == 0 {
+		candidates = o.Cfg.StackNames()
+	}
+	ordered, err := o.Cfg.ResolveOrder(candidates)
+	if err != nil {
+		return nil, err
+	}
+	headSHA, err := o.Repo.HeadSHA(ctx)
+	if err != nil {
+		return nil, err
+	}
+	dirty, err := o.Repo.IsDirty(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var dirtyFiles []string
+	if dirty {
+		dirtyFiles, _ = o.Repo.ChangedFiles(ctx, headSHA)
+	}
+
+	var selected []string
+	for _, name := range ordered {
+		st := o.Cfg.Stacks[name]
+		if skipLocal && st.Run == "local" {
+			fmt.Fprintf(out, "stack %s: skipped (run: local, --skip-local)\n", name)
+			continue
+		}
+		head, _, herr := o.Store.GetHead(ctx, name)
+		if errors.Is(herr, ledger.ErrNotFound) {
+			fmt.Fprintf(out, "stack %s: selected (not yet in ledger)\n", name)
+			selected = append(selected, name)
+			continue
+		}
+		if herr != nil {
+			return nil, fmt.Errorf("read ledger head for %s: %w", name, herr)
+		}
+		if head.WIP != nil {
+			fmt.Fprintf(out, "stack %s: selected (active WIP lease)\n", name)
+			selected = append(selected, name)
+			continue
+		}
+		if head.Targeted {
+			fmt.Fprintf(out, "stack %s: selected (previous targeted run)\n", name)
+			selected = append(selected, name)
+			continue
+		}
+		baseSHA := head.LastAppliedSHA
+		if baseSHA == "" {
+			baseSHA = head.LastMainlineSHA
+		}
+		if baseSHA == "" {
+			fmt.Fprintf(out, "stack %s: selected (no applied SHA in ledger)\n", name)
+			selected = append(selected, name)
+			continue
+		}
+		if baseSHA == headSHA {
+			if dirty && o.Cfg.StackMatchesAny(name, dirtyFiles) {
+				fmt.Fprintf(out, "stack %s: selected (uncommitted changes at %s)\n", name, shortSHA(headSHA))
+				selected = append(selected, name)
+			} else {
+				fmt.Fprintf(out, "stack %s: skipped (already applied at %s)\n", name, shortSHA(headSHA))
+			}
+			continue
+		}
+		files, derr := o.Repo.DiffFilesBetween(ctx, baseSHA, headSHA)
+		if derr != nil && head.LastMainlineSHA != "" && head.LastMainlineSHA != baseSHA {
+			baseSHA = head.LastMainlineSHA
+			files, derr = o.Repo.DiffFilesBetween(ctx, baseSHA, headSHA)
+		}
+		if derr != nil {
+			fmt.Fprintf(out, "stack %s: selected (cannot diff %s..%s locally; running conservatively)\n", name, shortSHA(baseSHA), shortSHA(headSHA))
+			selected = append(selected, name)
+			continue
+		}
+		if dirty {
+			files = append(files, dirtyFiles...)
+		}
+		if o.Cfg.StackMatchesAny(name, files) {
+			fmt.Fprintf(out, "stack %s: selected (changed since %s)\n", name, shortSHA(baseSHA))
+			selected = append(selected, name)
+		} else {
+			fmt.Fprintf(out, "stack %s: skipped (no changes since %s)\n", name, shortSHA(baseSHA))
+		}
+	}
+	return selected, nil
 }
 
 func (o *Orchestrator) runOneStack(ctx context.Context, stackName string, opts Options) error {
