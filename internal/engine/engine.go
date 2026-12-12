@@ -50,12 +50,14 @@ type PlanOptions struct {
 	Fast      bool
 	Mode      Mode
 	MirrorDir string // optional read-only provider filesystem_mirror
+	Tracker   *ProcessTracker
 	Out       io.Writer
 }
 
 type ApplyOptions struct {
 	WorkDir string
 	Env     map[string]string
+	Tracker *ProcessTracker
 	Out     io.Writer
 }
 

@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/shedrachokonofua/yuba/internal/creds"
@@ -29,6 +30,7 @@ type Supervisor struct {
 	SocketPath string
 	LogPath    string
 	Executor   PlanExecutor
+	Tracker    *engine.ProcessTracker
 
 	mu         sync.Mutex
 	state      RunState
@@ -154,6 +156,16 @@ func (s *Supervisor) handleConn(ctx context.Context, conn net.Conn) {
 		case FrameCancel:
 			var msg CancelMsg
 			_ = json.Unmarshal(body, &msg)
+			// Graceful cancel sends SIGINT directly to the running child (e.g. tofu) so it can persist state.
+			if s.Tracker != nil {
+				switch msg.Mode {
+				case "force":
+					_ = s.Tracker.Signal(syscall.SIGINT)
+					_ = s.Tracker.Signal(syscall.SIGINT)
+				default:
+					_ = s.Tracker.Signal(syscall.SIGINT)
+				}
+			}
 			select {
 			case s.cancelCh <- msg.Mode:
 			default:

@@ -298,7 +298,13 @@ func (t *TofuAdapter) Apply(ctx context.Context, st config.StackConfig, art *Pla
 		cmd.Stdout = &buf
 	}
 
-	runErr := cmd.Run()
+	if err := cmd.Start(); err != nil {
+		return &ApplyResult{Err: err}, err
+	}
+	opts.Tracker.Set(cmd.Process)
+	runErr := cmd.Wait()
+	opts.Tracker.Set(nil)
+
 	applied, failed := ParseTofuApplyJSON(&buf)
 	return &ApplyResult{
 		AppliedAddrs: applied,

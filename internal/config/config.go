@@ -172,6 +172,8 @@ type GateConfig struct {
 type StackConfig struct {
 	Engine      string      `yaml:"engine"` // tofu | nixos | ansible
 	Dir         string      `yaml:"dir"`
+	StateBucket string      `yaml:"state_bucket"`
+	StateKey    string      `yaml:"state_key"`
 	Flake       string      `yaml:"flake"`
 	Targets     []string    `yaml:"targets"`
 	Playbook    string      `yaml:"playbook"`

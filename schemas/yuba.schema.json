@@ -159,6 +159,8 @@
       "properties": {
         "engine": { "type": "string", "enum": ["tofu", "nixos", "ansible"] },
         "dir": { "type": "string" },
+        "state_bucket": { "type": "string" },
+        "state_key": { "type": "string" },
         "flake": { "type": "string" },
         "targets": {
           "type": "array",

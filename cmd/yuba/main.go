@@ -243,9 +243,14 @@ stacks:
 					leaseStr = fmt.Sprintf("%s/%s (#%d)", l.Holder.Host, l.Holder.Worktree, l.Fence)
 				}
 				wipStr := "clean"
+				if st.StateKey != "" && head.StateFingerprint != "" {
+					if liveFP, ferr := store.HeadObjectFingerprint(cmd.Context(), st.StateBucket, st.StateKey); ferr == nil && liveFP != "" && liveFP != head.StateFingerprint {
+						wipStr = "DRIFT ⚠ (state moved outside yuba)"
+					}
+				}
 				if head.WIP != nil {
 					wipStr = fmt.Sprintf("WIP %s/%s (%s)", head.WIP.Holder.Host, head.WIP.Holder.Worktree, time.Since(head.WIP.Since).Round(time.Minute))
-				} else if head.Targeted {
+				} else if head.Targeted && wipStr == "clean" {
 					wipStr = "targeted (run reconcile)"
 				}
 				fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n",
@@ -340,6 +345,40 @@ stacks:
 					r.RunID, r.Mode, r.Status, short(r.BaseSHA), r.Actor.Host, r.Actor.Worktree, r.FinishedAt.Format(time.RFC3339))
 			}
 			return tw.Flush()
+		},
+	})
+	runsCmd.AddCommand(&cobra.Command{
+		Use:   "show <run-id>",
+		Short: "Inspect a live remote run's state, plan SHA, and redacted summary",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			cfg, _, _, err := loadAll(cmd.Context())
+			if err != nil {
+				return err
+			}
+			rc, ok := cfg.Runners[cfg.Defaults.Runner]
+			if !ok {
+				return fmt.Errorf("no default remote runner configured")
+			}
+			st, err := (&runner.SSHClient{Target: rc}).Status(cmd.Context(), args[0])
+			if err != nil {
+				return err
+			}
+			out := cmd.OutOrStdout()
+			fmt.Fprintf(out, "run: %s  stack: %s  state: %s  actor: %s/%s\n", st.RunID, st.Stack, st.State, st.Actor.Host, st.Actor.Worktree)
+			if st.PlanSHA256 != "" {
+				fmt.Fprintf(out, "plan_sha256: %s\n", st.PlanSHA256)
+			}
+			if st.Summary != nil {
+				fmt.Fprintf(out, "changes: +%d ~%d -%d ±%d\n", st.Summary.Add, st.Summary.Change, st.Summary.Destroy, st.Summary.Replace)
+				for _, c := range st.Summary.Changes {
+					fmt.Fprintf(out, "  %-14v %s\n", c.Actions, c.Address)
+				}
+			}
+			if st.Error != "" {
+				fmt.Fprintf(out, "error: %s\n", st.Error)
+			}
+			return nil
 		},
 	})
 	runsCmd.AddCommand(&cobra.Command{
@@ -447,7 +486,7 @@ stacks:
 		Short: "Resync ledger pointers after a break-glass raw tofu apply",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			_, store, repo, err := loadAll(cmd.Context())
+			cfg, store, repo, err := loadAll(cmd.Context())
 			if err != nil {
 				return err
 			}
@@ -455,9 +494,16 @@ stacks:
 			if err != nil {
 				return err
 			}
+			var liveFP string
+			if st, ok := cfg.Stacks[args[0]]; ok && st.StateKey != "" {
+				liveFP, _ = store.HeadObjectFingerprint(cmd.Context(), st.StateBucket, st.StateKey)
+			}
 			_, _, err = ledger.WriteHeadFenced(cmd.Context(), store, args[0], 0, func(h *ledger.Head) error {
 				h.LastMainlineSHA = sha
 				h.LastAppliedSHA = sha
+				if liveFP != "" {
+					h.StateFingerprint = liveFP
+				}
 				h.Intent = nil
 				return nil
 			})
@@ -501,8 +547,10 @@ stacks:
 			runID := args[0]
 			sockPath := filepath.Join("/run/yuba-run", runID, "control.sock")
 			logPath := filepath.Join("/run/yuba/runs", runID, "output.log")
-			exec := &runner.RealExecutor{MirrorDir: "/var/cache/yuba/providers"}
+			tracker := &engine.ProcessTracker{}
+			exec := &runner.RealExecutor{MirrorDir: "/var/cache/yuba/providers", Tracker: tracker}
 			sup := runner.NewSupervisor(runID, sockPath, logPath, exec)
+			sup.Tracker = tracker
 			return sup.Serve(cmd.Context())
 		},
 	})

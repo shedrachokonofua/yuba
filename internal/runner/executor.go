@@ -19,16 +19,18 @@ import (
 
 // RealExecutor executes real OpenTofu / NixOS / Ansible plans & applies inside `yuba-run@<id>.service`.
 type RealExecutor struct {
-	MirrorDir string
-	workDir   string
-	cfg       *config.Config
-	stack     config.StackConfig
-	adapter   engine.Adapter
-	store     ledger.Store
-	lease     *ledger.Lease
-	leaseETag string
-	hbCancel  context.CancelFunc
-	startedAt time.Time
+	MirrorDir  string
+	Tracker    *engine.ProcessTracker
+	planEncHCL string // ephemeral per-run TF_ENCRYPTION held strictly in RAM
+	workDir    string
+	cfg        *config.Config
+	stack      config.StackConfig
+	adapter    engine.Adapter
+	store      ledger.Store
+	lease      *ledger.Lease
+	leaseETag  string
+	hbCancel   context.CancelFunc
+	startedAt  time.Time
 }
 
 func (e *RealExecutor) RunPlan(ctx context.Context, req *SubmitMsg, out io.Writer) (*engine.PlanArtifact, *engine.PlanSummary, []engine.GateViolation, error) {
@@ -71,6 +73,14 @@ func (e *RealExecutor) RunPlan(ctx context.Context, req *SubmitMsg, out io.Write
 	}
 	defer cleanup()
 
+	// Encrypt plan.bin in PrivateTmp using an ephemeral RAM-only AES-GCM key (OpenTofu TF_ENCRYPTION).
+	if st.Engine == "tofu" && credEnv["TF_ENCRYPTION"] == "" {
+		if enc, eerr := engine.EphemeralPlanEncryptionEnv(); eerr == nil {
+			e.planEncHCL = enc
+			credEnv["TF_ENCRYPTION"] = enc
+		}
+	}
+
 	// Initialize S3 store & acquire fenced lease (with background heartbeat) for mutating runs.
 	if req.Mode != engine.ModePlan {
 		for k, v := range credEnv {
@@ -99,6 +109,7 @@ func (e *RealExecutor) RunPlan(ctx context.Context, req *SubmitMsg, out io.Write
 		Fast:      req.Fast,
 		Mode:      req.Mode,
 		MirrorDir: e.MirrorDir,
+		Tracker:   e.Tracker,
 		Out:       out,
 	})
 	if err != nil {
@@ -129,6 +140,7 @@ func (e *RealExecutor) RunPlan(ctx context.Context, req *SubmitMsg, out io.Write
 
 func (e *RealExecutor) RunApply(ctx context.Context, req *SubmitMsg, art *engine.PlanArtifact, applyCreds *creds.Payload, out io.Writer) (*engine.ApplyResult, error) {
 	defer func() {
+		e.planEncHCL = ""
 		e.releaseLease()
 		if e.workDir != "" {
 			_ = os.RemoveAll(e.workDir)
@@ -140,6 +152,9 @@ func (e *RealExecutor) RunApply(ctx context.Context, req *SubmitMsg, art *engine
 		return nil, err
 	}
 	defer cleanup()
+	if e.planEncHCL != "" && credEnv["TF_ENCRYPTION"] == "" {
+		credEnv["TF_ENCRYPTION"] = e.planEncHCL
+	}
 
 	if e.store != nil && e.lease != nil {
 		_, _, _ = ledger.WriteHeadFenced(ctx, e.store, req.Stack, e.lease.Fence, func(h *ledger.Head) error {
@@ -158,6 +173,7 @@ func (e *RealExecutor) RunApply(ctx context.Context, req *SubmitMsg, art *engine
 	res, applyErr := e.adapter.Apply(ctx, e.stack, art, engine.ApplyOptions{
 		WorkDir: e.workDir,
 		Env:     credEnv,
+		Tracker: e.Tracker,
 		Out:     out,
 	})
 

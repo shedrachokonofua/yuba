@@ -139,12 +139,19 @@ func (o *Orchestrator) runOneStack(ctx context.Context, stackName string, opts O
 		inputPins = append(inputPins, ledger.InputPin{Path: inp.Path, SHA: isha, Dirty: idirty})
 	}
 
-	// Read ledger head & enforce ancestry + WIP guards.
+	// Read ledger head & enforce ancestry + WIP + out-of-band fingerprint guards.
 	head, _, err := o.Store.GetHead(ctx, stackName)
 	if errors.Is(err, ledger.ErrNotFound) {
 		head = &ledger.Head{Stack: stackName, Resources: map[string]ledger.ResourceProvenance{}}
 	} else if err != nil {
 		return err
+	}
+
+	if st.StateKey != "" && head.StateFingerprint != "" {
+		if liveFP, ferr := o.Store.HeadObjectFingerprint(ctx, st.StateBucket, st.StateKey); ferr == nil && liveFP != "" && liveFP != head.StateFingerprint {
+			fmt.Fprintf(opts.Out, "⚠ out-of-band drift: state moved outside yuba (%s -> %s); run `yuba ledger repair %s` after reviewing\n",
+				head.StateFingerprint, liveFP, stackName)
+		}
 	}
 
 	// Auto-clear WIP if mainline tree now matches the WIP snapshot tree!
@@ -358,27 +365,35 @@ func (o *Orchestrator) runLocal(
 		errStr = applyErr.Error()
 	}
 
+	var newStateFP string
+	if st.StateKey != "" {
+		if fp, ferr := o.Store.HeadObjectFingerprint(ctx, st.StateBucket, st.StateKey); ferr == nil {
+			newStateFP = fp
+		}
+	}
+
 	rec := &ledger.RunRecord{
-		RunID:         runID,
-		RepoID:        o.Cfg.RepoID,
-		Stack:         stackName,
-		Engine:        st.Engine,
-		EngineVersion: art.EngineVersion,
-		Mode:          string(opts.Mode),
-		Runner:        "local",
-		Actor:         actor,
-		ApprovedBy:    &actor,
-		Fence:         lease.Fence,
-		BaseSHA:       headSHA,
-		WIP:           isWIP,
-		Targeted:      art.Targeted,
-		PlanSHA256:    art.SHA256,
-		Changes:       sum.Changes,
-		Inputs:        inputPins,
-		Status:        status,
-		Error:         errStr,
-		StartedAt:     startedAt,
-		FinishedAt:    finishedAt,
+		RunID:            runID,
+		RepoID:           o.Cfg.RepoID,
+		Stack:            stackName,
+		Engine:           st.Engine,
+		EngineVersion:    art.EngineVersion,
+		Mode:             string(opts.Mode),
+		Runner:           "local",
+		Actor:            actor,
+		ApprovedBy:       &actor,
+		Fence:            lease.Fence,
+		BaseSHA:          headSHA,
+		WIP:              isWIP,
+		Targeted:         art.Targeted,
+		PlanSHA256:       art.SHA256,
+		Changes:          sum.Changes,
+		Inputs:           inputPins,
+		Status:           status,
+		Error:            errStr,
+		StartedAt:        startedAt,
+		FinishedAt:       finishedAt,
+		StateFingerprint: newStateFP,
 	}
 	if snap != nil {
 		rec.TreeID = snap.TreeID
@@ -400,6 +415,9 @@ func (o *Orchestrator) runLocal(
 		h.LastAppliedSHA = headSHA
 		h.LastAppliedBy = &actor
 		h.LastAppliedAt = &finishedAt
+		if newStateFP != "" {
+			h.StateFingerprint = newStateFP
+		}
 		h.Inputs = inputPins
 		if art.Targeted {
 			h.Targeted = true

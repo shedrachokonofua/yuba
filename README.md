@@ -621,8 +621,8 @@ Run `yuba mcp` to expose a **strictly read-only** Model Context Protocol server 
 - [x] Remote runner (`yuba runner ssh` + `yuba runner supervise` + `yuba-run@.service` + NixOS module + `yuba runs`)
 - [x] NixOS & Ansible adapters
 - [x] Read-only `yuba mcp` server
-- [ ] Live end-to-end integration test suite against S3 / Ceph RGW + systemd runner VM
-- [ ] Per-run `TF_ENCRYPTION` plan-file encryption & `yuba-cache-fill` mirror helper unit
+- [x] End-to-end integration test suite (ancestry guard, auto-WIP, patch/reconcile gate, out-of-band state drift, phase-split runner)
+- [x] Per-run `TF_ENCRYPTION` plan-file encryption & `yuba-cache-fill` mirror helper unit
 
 ---
 

@@ -76,6 +76,21 @@ func (c *SSHClient) Approve(ctx context.Context, msg ApproveMsg) (*StatusMsg, er
 	return readStatusOrErr(stdout)
 }
 
+func (c *SSHClient) Status(ctx context.Context, runID string) (*StatusMsg, error) {
+	cmd, stdin, stdout, err := c.open(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		_ = stdin.Close()
+		_ = cmd.Wait()
+	}()
+	if err := WriteFrame(stdin, FrameStatus, StatusMsg{RunID: runID}); err != nil {
+		return nil, err
+	}
+	return readStatusOrErr(stdout)
+}
+
 func (c *SSHClient) Cancel(ctx context.Context, runID, mode string) (*StatusMsg, error) {
 	cmd, stdin, stdout, err := c.open(ctx)
 	if err != nil {

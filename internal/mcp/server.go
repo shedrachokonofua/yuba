@@ -194,11 +194,20 @@ func (s *Server) callTool(ctx context.Context, name string, args map[string]any)
 			if errors.Is(lerr, ledger.ErrNotFound) {
 				lease = nil
 			}
+			stCfg := s.Cfg.Stacks[stName]
+			drift := false
+			if stCfg.StateKey != "" && head.StateFingerprint != "" {
+				if liveFP, ferr := s.Store.HeadObjectFingerprint(ctx, stCfg.StateBucket, stCfg.StateKey); ferr == nil && liveFP != "" && liveFP != head.StateFingerprint {
+					drift = true
+				}
+			}
 			rows = append(rows, map[string]any{
 				"stack":             stName,
-				"engine":            s.Cfg.Stacks[stName].Engine,
+				"engine":            stCfg.Engine,
 				"last_mainline_sha": head.LastMainlineSHA,
 				"last_applied_sha":  head.LastAppliedSHA,
+				"state_fingerprint": head.StateFingerprint,
+				"out_of_band_drift": drift,
 				"targeted_debt":     head.Targeted,
 				"wip":               head.WIP,
 				"active_lease":      lease,

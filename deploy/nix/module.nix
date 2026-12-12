@@ -35,6 +35,18 @@ in
       default = 2;
       description = "How many days to keep ephemeral tmpfs run logs before GC.";
     };
+
+    mirrorStackDirs = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [ ];
+      description = "Optional list of OpenTofu stack directories on the host to mirror into /var/cache/yuba/providers.";
+    };
+
+    opentofuPackage = lib.mkOption {
+      type = lib.types.package;
+      default = pkgs.opentofu;
+      description = "OpenTofu package used by yuba-cache-fill.";
+    };
   };
 
   config = lib.mkIf cfg.enable {
@@ -120,6 +132,34 @@ in
       serviceConfig = {
         Type = "oneshot";
         ExecStart = "${pkgs.findutils}/bin/find /run/yuba/runs -mindepth 1 -maxdepth 1 -mtime +${toString cfg.logRetentionDays} -exec rm -rf {} +";
+      };
+    };
+
+    systemd.services.yuba-cache-fill = lib.mkIf (cfg.mirrorStackDirs != [ ]) {
+      description = "Populate read-only OpenTofu filesystem_mirror for yuba runners";
+      after = [ "network-online.target" ];
+      wants = [ "network-online.target" ];
+      serviceConfig = {
+        Type = "oneshot";
+        User = "root";
+        ExecStart = pkgs.writeShellScript "yuba-cache-fill" ''
+          set -euo pipefail
+          mkdir -p /var/cache/yuba/providers
+          ${lib.concatMapStringsSep "\n" (dir: ''
+            if [ -d "${dir}" ]; then
+              ${cfg.opentofuPackage}/bin/tofu -chdir="${dir}" providers mirror -platform=linux_amd64 /var/cache/yuba/providers
+            fi
+          '') cfg.mirrorStackDirs}
+          chmod -R a+rX /var/cache/yuba/providers
+        '';
+      };
+    };
+
+    systemd.timers.yuba-cache-fill = lib.mkIf (cfg.mirrorStackDirs != [ ]) {
+      wantedBy = [ "timers.target" ];
+      timerConfig = {
+        OnCalendar = "daily";
+        Persistent = true;
       };
     };
   };
