@@ -58,6 +58,31 @@ func newRootCmd() *cobra.Command {
 		if err != nil {
 			return nil, nil, nil, err
 		}
+		// Resolve ledger credentials via configured credential helper when requested
+		// or when ambient AWS credentials are absent and an "aws" helper is configured.
+		ledgerCred := cfg.Ledger.Credential
+		explicitLedgerCred := ledgerCred != ""
+		if !explicitLedgerCred && os.Getenv("AWS_ACCESS_KEY_ID") == "" {
+			if _, ok := cfg.Credentials["aws"]; ok {
+				ledgerCred = "aws"
+			}
+		}
+		if ledgerCred != "" {
+			payload, cerr := creds.Resolve(ctx, cfg, []string{ledgerCred}, creds.Request{
+				Phase: "ledger", Context: "local", RepoDir: cfg.RepoRoot,
+			}, 0, true)
+			if cerr != nil {
+				if explicitLedgerCred {
+					return nil, nil, nil, fmt.Errorf("ledger credential %q: %w", ledgerCred, cerr)
+				}
+			} else if payload != nil {
+				for k, v := range payload.Env {
+					if explicitLedgerCred || os.Getenv(k) == "" {
+						_ = os.Setenv(k, v)
+					}
+				}
+			}
+		}
 		store, err := ledger.NewS3Store(ctx, cfg.Ledger, cfg.RepoID)
 		if err != nil {
 			return nil, nil, nil, err

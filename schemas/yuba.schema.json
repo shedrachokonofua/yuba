@@ -27,7 +27,8 @@
         "endpoint": { "type": "string" },
         "prefix": { "type": "string", "default": "yuba/" },
         "sse_kms_key_id": { "type": "string" },
-        "lease_ttl": { "type": "string", "default": "2m" }
+        "lease_ttl": { "type": "string", "default": "2m" },
+        "credential": { "type": "string", "description": "Optional credential name from top-level credentials used to authenticate to the S3 ledger." }
       }
     },
     "git": {

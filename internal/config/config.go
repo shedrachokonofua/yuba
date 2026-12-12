@@ -45,6 +45,7 @@ type LedgerConfig struct {
 	Prefix      string `yaml:"prefix"`
 	SSEKMSKeyID string `yaml:"sse_kms_key_id"`
 	LeaseTTL    string `yaml:"lease_ttl"`
+	Credential  string `yaml:"credential"`
 }
 
 func (l LedgerConfig) ParsedLeaseTTL() time.Duration {
