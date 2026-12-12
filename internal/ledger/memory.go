@@ -151,7 +151,9 @@ func (m *MemoryStore) ReleaseLease(_ context.Context, stack string, expectedFenc
 	if l.Fence != expectedFence {
 		return ErrStaleFence
 	}
-	delete(m.leases, stack)
+	l.ExpiresAt = time.Unix(0, 0).UTC()
+	b, _ := json.Marshal(&l)
+	m.leases[stack] = memEntry{data: b, etag: m.nextETag()}
 	return nil
 }
 

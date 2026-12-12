@@ -242,7 +242,7 @@ func (s *S3Store) RenewLease(ctx context.Context, stack string, lease *Lease, et
 }
 
 func (s *S3Store) ReleaseLease(ctx context.Context, stack string, expectedFence uint64) error {
-	existing, _, err := s.GetLease(ctx, stack)
+	existing, etag, err := s.GetLease(ctx, stack)
 	if errors.Is(err, ErrNotFound) {
 		return nil
 	}
@@ -252,10 +252,20 @@ func (s *S3Store) ReleaseLease(ctx context.Context, stack string, expectedFence 
 	if existing.Fence != expectedFence {
 		return fmt.Errorf("%w: lease fence %d != expected %d", ErrStaleFence, existing.Fence, expectedFence)
 	}
-	_, err = s.client.DeleteObject(ctx, &s3.DeleteObjectInput{
-		Bucket: aws.String(s.bucket),
-		Key:    aws.String(s.key(stack, "lease.json")),
-	})
+	// Release via fenced PutObject tombstone (ExpiresAt=epoch) rather than DeleteObject so
+	// yuba works cleanly on delete-protected Terraform/OpenTofu S3 buckets (Deny s3:DeleteObject)
+	// and strictly preserves the highest fence counter even before head.json exists.
+	existing.ExpiresAt = time.Unix(0, 0).UTC()
+	raw, err := json.MarshalIndent(existing, "", "  ")
+	if err != nil {
+		return err
+	}
+	in := s.putInput(s.key(stack, "lease.json"), raw)
+	in.IfMatch = aws.String(etag)
+	_, err = s.client.PutObject(ctx, in)
+	if isPreconditionFailed(err) {
+		return ErrStaleFence
+	}
 	return err
 }
 
@@ -328,23 +338,22 @@ func (s *S3Store) HeadObjectFingerprint(ctx context.Context, bucket, key string)
 	return "etag:" + strings.Trim(aws.ToString(out.ETag), `"`), nil
 }
 
-// ProbeCAS proves that the S3 endpoint honors If-None-Match and If-Match conditional writes.
+// ProbeCAS proves that the S3 endpoint honors If-None-Match and If-Match conditional writes
+// without requiring s3:DeleteObject (compatible with delete-protected state buckets).
 func (s *S3Store) ProbeCAS(ctx context.Context) error {
-	probeKey := path.Join(s.prefix, s.repoID, "_doctor", fmt.Sprintf("cas-probe-%d.json", time.Now().UnixNano()))
-	defer func() {
-		_, _ = s.client.DeleteObject(context.Background(), &s3.DeleteObjectInput{
-			Bucket: aws.String(s.bucket),
-			Key:    aws.String(probeKey),
-		})
-	}()
+	probeKey := path.Join(s.prefix, s.repoID, "_doctor", "cas-probe.json")
 
+	// 1. Ensure probe object exists (If-None-Match:* either creates it or returns 412).
+	var liveETag string
 	in1 := s.putInput(probeKey, []byte(`{"probe":1}`))
 	in1.IfNoneMatch = aws.String("*")
-	if _, err := s.client.PutObject(ctx, in1); err != nil {
+	if out1, err := s.client.PutObject(ctx, in1); err == nil {
+		liveETag = aws.ToString(out1.ETag)
+	} else if !isPreconditionFailed(err) {
 		return fmt.Errorf("initial If-None-Match probe failed: %w", err)
 	}
 
-	// Second If-None-Match MUST fail with 412.
+	// 2. Duplicate If-None-Match:* MUST fail with 412.
 	in2 := s.putInput(probeKey, []byte(`{"probe":2}`))
 	in2.IfNoneMatch = aws.String("*")
 	if _, err := s.client.PutObject(ctx, in2); err == nil {
@@ -353,13 +362,30 @@ func (s *S3Store) ProbeCAS(ctx context.Context) error {
 		return fmt.Errorf("unexpected error during CAS probe: %w", err)
 	}
 
-	// Wrong If-Match ETag MUST fail with 412.
+	// 3. Wrong If-Match ETag MUST fail with 412.
 	in3 := s.putInput(probeKey, []byte(`{"probe":3}`))
 	in3.IfMatch = aws.String(`"00000000000000000000000000000000"`)
 	if _, err := s.client.PutObject(ctx, in3); err == nil {
 		return errors.New("S3 backend ignored bogus If-Match ETag (CAS NOT supported!)")
 	} else if !isPreconditionFailed(err) {
 		return fmt.Errorf("unexpected error during If-Match probe: %w", err)
+	}
+
+	// 4. Matching If-Match ETag MUST succeed (proves CAS overwrite works without DeleteObject).
+	if liveETag == "" {
+		head, err := s.client.HeadObject(ctx, &s3.HeadObjectInput{
+			Bucket: aws.String(s.bucket),
+			Key:    aws.String(probeKey),
+		})
+		if err != nil {
+			return fmt.Errorf("head CAS probe object: %w", err)
+		}
+		liveETag = aws.ToString(head.ETag)
+	}
+	in4 := s.putInput(probeKey, []byte(fmt.Sprintf(`{"probe":%d}`, time.Now().Unix())))
+	in4.IfMatch = aws.String(liveETag)
+	if _, err := s.client.PutObject(ctx, in4); err != nil {
+		return fmt.Errorf("matching If-Match overwrite failed: %w", err)
 	}
 	return nil
 }

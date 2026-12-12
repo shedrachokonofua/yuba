@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"time"
 
 	"github.com/shedrachokonofua/yuba/internal/config"
 	"github.com/shedrachokonofua/yuba/internal/gitx"
@@ -191,7 +192,7 @@ func (s *Server) callTool(ctx context.Context, name string, args map[string]any)
 				return nil, err
 			}
 			lease, _, lerr := s.Store.GetLease(ctx, stName)
-			if errors.Is(lerr, ledger.ErrNotFound) {
+			if errors.Is(lerr, ledger.ErrNotFound) || (lease != nil && !time.Now().UTC().Before(lease.ExpiresAt)) {
 				lease = nil
 			}
 			stCfg := s.Cfg.Stacks[stName]
