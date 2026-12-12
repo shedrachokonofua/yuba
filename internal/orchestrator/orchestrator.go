@@ -29,6 +29,7 @@ type Options struct {
 	ForceRemote bool
 	Changed     bool
 	SkipLocal   bool
+	WaitLease   time.Duration
 	AllowAddrs  []string
 	AckRevert   []string
 	TakeWIP     bool
@@ -39,9 +40,17 @@ type Options struct {
 }
 
 type Orchestrator struct {
-	Cfg   *config.Config
-	Store ledger.Store
-	Repo  *gitx.Repo
+	Cfg               *config.Config
+	Store             ledger.Store
+	Repo              *gitx.Repo
+	LeasePollInterval time.Duration // defaults to 5s when <= 0
+}
+
+func (o *Orchestrator) pollInterval() time.Duration {
+	if o.LeasePollInterval > 0 {
+		return o.LeasePollInterval
+	}
+	return 5 * time.Second
 }
 
 func NewRunID() string {
@@ -149,64 +158,101 @@ func (o *Orchestrator) SelectChangedStacks(ctx context.Context, stackArgs []stri
 			fmt.Fprintf(out, "stack %s: skipped (run: local, --skip-local)\n", name)
 			continue
 		}
-		head, _, herr := o.Store.GetHead(ctx, name)
-		if errors.Is(herr, ledger.ErrNotFound) {
-			fmt.Fprintf(out, "stack %s: selected (not yet in ledger)\n", name)
-			selected = append(selected, name)
-			continue
+		needs, reason, err := o.stackNeedsRun(ctx, name, headSHA, dirty, dirtyFiles)
+		if err != nil {
+			return nil, err
 		}
-		if herr != nil {
-			return nil, fmt.Errorf("read ledger head for %s: %w", name, herr)
-		}
-		if head.WIP != nil {
-			fmt.Fprintf(out, "stack %s: selected (active WIP lease)\n", name)
-			selected = append(selected, name)
-			continue
-		}
-		if head.Targeted {
-			fmt.Fprintf(out, "stack %s: selected (previous targeted run)\n", name)
-			selected = append(selected, name)
-			continue
-		}
-		baseSHA := head.LastAppliedSHA
-		if baseSHA == "" {
-			baseSHA = head.LastMainlineSHA
-		}
-		if baseSHA == "" {
-			fmt.Fprintf(out, "stack %s: selected (no applied SHA in ledger)\n", name)
-			selected = append(selected, name)
-			continue
-		}
-		if baseSHA == headSHA {
-			if dirty && o.Cfg.StackMatchesAny(name, dirtyFiles) {
-				fmt.Fprintf(out, "stack %s: selected (uncommitted changes at %s)\n", name, shortSHA(headSHA))
-				selected = append(selected, name)
-			} else {
-				fmt.Fprintf(out, "stack %s: skipped (already applied at %s)\n", name, shortSHA(headSHA))
-			}
-			continue
-		}
-		files, derr := o.Repo.DiffFilesBetween(ctx, baseSHA, headSHA)
-		if derr != nil && head.LastMainlineSHA != "" && head.LastMainlineSHA != baseSHA {
-			baseSHA = head.LastMainlineSHA
-			files, derr = o.Repo.DiffFilesBetween(ctx, baseSHA, headSHA)
-		}
-		if derr != nil {
-			fmt.Fprintf(out, "stack %s: selected (cannot diff %s..%s locally; running conservatively)\n", name, shortSHA(baseSHA), shortSHA(headSHA))
-			selected = append(selected, name)
-			continue
-		}
-		if dirty {
-			files = append(files, dirtyFiles...)
-		}
-		if o.Cfg.StackMatchesAny(name, files) {
-			fmt.Fprintf(out, "stack %s: selected (changed since %s)\n", name, shortSHA(baseSHA))
+		if needs {
+			fmt.Fprintf(out, "stack %s: selected (%s)\n", name, reason)
 			selected = append(selected, name)
 		} else {
-			fmt.Fprintf(out, "stack %s: skipped (no changes since %s)\n", name, shortSHA(baseSHA))
+			fmt.Fprintf(out, "stack %s: skipped (%s)\n", name, reason)
 		}
 	}
 	return selected, nil
+}
+
+func (o *Orchestrator) stackNeedsRun(ctx context.Context, name, headSHA string, dirty bool, dirtyFiles []string) (bool, string, error) {
+	head, _, herr := o.Store.GetHead(ctx, name)
+	if errors.Is(herr, ledger.ErrNotFound) {
+		return true, "not yet in ledger", nil
+	}
+	if herr != nil {
+		return false, "", fmt.Errorf("read ledger head for %s: %w", name, herr)
+	}
+	if head.WIP != nil {
+		return true, "active WIP lease", nil
+	}
+	if head.Targeted {
+		return true, "previous targeted run", nil
+	}
+	baseSHA := head.LastAppliedSHA
+	if baseSHA == "" {
+		baseSHA = head.LastMainlineSHA
+	}
+	if baseSHA == "" {
+		return true, "no applied SHA in ledger", nil
+	}
+	if baseSHA == headSHA {
+		if dirty && o.Cfg.StackMatchesAny(name, dirtyFiles) {
+			return true, fmt.Sprintf("uncommitted changes at %s", shortSHA(headSHA)), nil
+		}
+		return false, fmt.Sprintf("already applied at %s", shortSHA(headSHA)), nil
+	}
+	files, derr := o.Repo.DiffFilesBetween(ctx, baseSHA, headSHA)
+	if derr != nil && head.LastMainlineSHA != "" && head.LastMainlineSHA != baseSHA {
+		baseSHA = head.LastMainlineSHA
+		files, derr = o.Repo.DiffFilesBetween(ctx, baseSHA, headSHA)
+	}
+	if derr != nil {
+		return true, fmt.Sprintf("cannot diff %s..%s locally; running conservatively", shortSHA(baseSHA), shortSHA(headSHA)), nil
+	}
+	if dirty {
+		files = append(files, dirtyFiles...)
+	}
+	if o.Cfg.StackMatchesAny(name, files) {
+		return true, fmt.Sprintf("changed since %s", shortSHA(baseSHA)), nil
+	}
+	return false, fmt.Sprintf("no changes since %s", shortSHA(baseSHA)), nil
+}
+
+// waitForLeaseClear polls the stack's S3 lease until it clears or expires, up to waitDur.
+// Returns (waited, nil) once clear, or an error if the timeout or context expires first.
+func (o *Orchestrator) waitForLeaseClear(ctx context.Context, stackName string, waitDur time.Duration, out io.Writer) (bool, error) {
+	deadline := time.Now().Add(waitDur)
+	waited := false
+	lastRunID := ""
+	for {
+		l, _, err := o.Store.GetLease(ctx, stackName)
+		if errors.Is(err, ledger.ErrNotFound) || (err == nil && !time.Now().UTC().Before(l.ExpiresAt)) {
+			return waited, nil
+		}
+		if err != nil {
+			return waited, err
+		}
+		if time.Now().After(deadline) {
+			return waited, fmt.Errorf("%w by %s/%s (run %s, timed out after waiting %s)",
+				ledger.ErrLeaseHeld, l.Holder.Host, l.Holder.Worktree, l.RunID, waitDur)
+		}
+		if l.RunID != lastRunID {
+			fmt.Fprintf(out, "stack %s: waiting for lease held by %s/%s (run %s, up to %s)...\n",
+				stackName, l.Holder.Host, l.Holder.Worktree, l.RunID, time.Until(deadline).Round(time.Second))
+			lastRunID = l.RunID
+		}
+		waited = true
+		sleep := o.pollInterval()
+		if rem := time.Until(deadline); rem < sleep {
+			sleep = rem
+		}
+		if sleep <= 0 {
+			sleep = 10 * time.Millisecond
+		}
+		select {
+		case <-ctx.Done():
+			return waited, ctx.Err()
+		case <-time.After(sleep):
+		}
+	}
 }
 
 func (o *Orchestrator) runOneStack(ctx context.Context, stackName string, opts Options) error {
@@ -253,6 +299,33 @@ func (o *Orchestrator) runOneStack(ctx context.Context, stackName string, opts O
 			return fmt.Errorf("input repo %s has uncommitted changes (require_clean: true)", inp.Path)
 		}
 		inputPins = append(inputPins, ledger.InputPin{Path: inp.Path, SHA: isha, Dirty: idirty})
+	}
+
+	// If another actor holds the lease and --wait-lease is configured, wait for it
+	// to clear, then re-evaluate --changed so we skip duplicate runs if they already applied HEAD.
+	if opts.Mode != engine.ModePlan && opts.WaitLease > 0 {
+		waited, werr := o.waitForLeaseClear(ctx, stackName, opts.WaitLease, opts.Out)
+		if werr != nil {
+			return werr
+		}
+		if opts.Changed {
+			var dirtyFiles []string
+			if dirty {
+				dirtyFiles, _ = o.Repo.ChangedFiles(ctx, headSHA)
+			}
+			needs, reason, nerr := o.stackNeedsRun(ctx, stackName, headSHA, dirty, dirtyFiles)
+			if nerr != nil {
+				return nerr
+			}
+			if !needs {
+				if waited {
+					fmt.Fprintf(opts.Out, "stack %s: skipped after waiting for lease (%s)\n", stackName, reason)
+				} else {
+					fmt.Fprintf(opts.Out, "stack %s: skipped (%s)\n", stackName, reason)
+				}
+				return nil
+			}
+		}
 	}
 
 	// Read ledger head & enforce ancestry + WIP + out-of-band fingerprint guards.
@@ -351,16 +424,39 @@ func (o *Orchestrator) runLocal(
 		return err
 	}
 
-	// Acquire fenced S3 CAS lease for mutating modes.
+	// Acquire fenced S3 CAS lease for mutating modes (retrying up to WaitLease if another actor races us).
 	var lease *ledger.Lease
 	var leaseETag string
 	if opts.Mode != engine.ModePlan {
-		lease, leaseETag, err = o.Store.AcquireLease(ctx, stackName, runID, actor, o.Cfg.Ledger.ParsedLeaseTTL())
-		if err != nil {
-			return err
+		deadline := time.Now().Add(opts.WaitLease)
+		for {
+			lease, leaseETag, err = o.Store.AcquireLease(ctx, stackName, runID, actor, o.Cfg.Ledger.ParsedLeaseTTL())
+			if err == nil {
+				break
+			}
+			if !errors.Is(err, ledger.ErrLeaseHeld) || opts.WaitLease <= 0 || time.Now().After(deadline) {
+				return err
+			}
+			fmt.Fprintf(opts.Out, "stack %s: %v; waiting to retry...\n", stackName, err)
+			sleep := o.pollInterval()
+			if rem := time.Until(deadline); rem < sleep {
+				sleep = rem
+			}
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(sleep):
+			}
 		}
 		defer func() { _ = o.Store.ReleaseLease(context.Background(), stackName, lease.Fence) }()
 		_ = leaseETag
+		if opts.Changed {
+			needs, reason, nerr := o.stackNeedsRun(ctx, stackName, headSHA, false, nil)
+			if nerr == nil && !needs {
+				fmt.Fprintf(opts.Out, "stack %s: skipped after acquiring lease (%s)\n", stackName, reason)
+				return nil
+			}
+		}
 	}
 
 	minTTL := st.ParsedMaxDuration(o.Cfg.Defaults.ParsedMaxDuration())

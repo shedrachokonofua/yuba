@@ -194,6 +194,7 @@ stacks:
 	// yuba apply [stack...]
 	{
 		var fast, local, remote, changed, skipLocal, take, ignoreTTL, yes bool
+		var waitLease time.Duration
 		var allowAddrs, ackRevert []string
 		c := &cobra.Command{
 			Use:   "apply [stack...]",
@@ -206,7 +207,7 @@ stacks:
 				orch := &orchestrator.Orchestrator{Cfg: cfg, Store: store, Repo: repo}
 				return orch.RunStacks(cmd.Context(), args, orchestrator.Options{
 					Mode: engine.ModePatch, Fast: fast, ForceLocal: local, ForceRemote: remote,
-					Changed: changed, SkipLocal: skipLocal,
+					Changed: changed, SkipLocal: skipLocal, WaitLease: waitLease,
 					AllowAddrs: allowAddrs, AckRevert: ackRevert, TakeWIP: take, IgnoreTTL: ignoreTTL,
 					AutoApprove: yes, Out: cmd.OutOrStdout(), In: cmd.InOrStdin(),
 				})
@@ -217,6 +218,7 @@ stacks:
 		c.Flags().BoolVar(&remote, "remote", false, "require remote runner execution")
 		c.Flags().BoolVar(&changed, "changed", false, "only run stacks with changes since their ledger applied SHA")
 		c.Flags().BoolVar(&skipLocal, "skip-local", false, "skip stacks pinned to run: local")
+		c.Flags().DurationVar(&waitLease, "wait-lease", 0, "wait up to this duration for an active stack lease to clear (e.g. 10m)")
 		c.Flags().StringSliceVar(&allowAddrs, "allow", nil, "explicitly allow delete/replace on resource address")
 		c.Flags().StringSliceVar(&ackRevert, "ack-revert", nil, "explicitly acknowledge reverting mainline changes")
 		c.Flags().BoolVar(&take, "take", false, "take over an active WIP lease")
@@ -228,6 +230,7 @@ stacks:
 	// yuba reconcile [stack...]
 	{
 		var local, remote, changed, skipLocal, ignoreTTL, yes bool
+		var waitLease time.Duration
 		c := &cobra.Command{
 			Use:   "reconcile [stack...]",
 			Short: "Full-parity converge from clean detached origin/main (allows deletes, clears WIP)",
@@ -239,7 +242,7 @@ stacks:
 				orch := &orchestrator.Orchestrator{Cfg: cfg, Store: store, Repo: repo}
 				return orch.RunStacks(cmd.Context(), args, orchestrator.Options{
 					Mode: engine.ModeReconcile, ForceLocal: local, ForceRemote: remote,
-					Changed: changed, SkipLocal: skipLocal,
+					Changed: changed, SkipLocal: skipLocal, WaitLease: waitLease,
 					IgnoreTTL: ignoreTTL, AutoApprove: yes, Out: cmd.OutOrStdout(), In: cmd.InOrStdin(),
 				})
 			},
@@ -248,6 +251,7 @@ stacks:
 		c.Flags().BoolVar(&remote, "remote", false, "require remote runner")
 		c.Flags().BoolVar(&changed, "changed", false, "only run stacks with changes since their ledger applied SHA")
 		c.Flags().BoolVar(&skipLocal, "skip-local", false, "skip stacks pinned to run: local")
+		c.Flags().DurationVar(&waitLease, "wait-lease", 0, "wait up to this duration for an active stack lease to clear (e.g. 10m)")
 		c.Flags().BoolVar(&ignoreTTL, "ignore-ttl", false, "bypass credential TTL check")
 		c.Flags().BoolVar(&yes, "yes", false, "auto-approve")
 		root.AddCommand(c)

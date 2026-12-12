@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/shedrachokonofua/yuba/internal/config"
 	"github.com/shedrachokonofua/yuba/internal/engine"
@@ -247,5 +248,68 @@ func TestSelectChangedStacksAndSkipLocal(t *testing.T) {
 	}
 	if len(got) != 0 {
 		t.Fatalf("expected 0 stacks when apps already applied at HEAD, got %v\nlog:\n%s", got, buf.String())
+	}
+}
+
+func TestWaitLeaseSkipsWhenHolderAppliesHEAD(t *testing.T) {
+	ctx := context.Background()
+	work := t.TempDir()
+	gitCmd(t, work, "init", "-b", "main")
+	if err := os.MkdirAll(filepath.Join(work, "tofu/apps"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(work, "tofu/apps/a.tf"), []byte("# v1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitCmd(t, work, "add", ".")
+	gitCmd(t, work, "commit", "-m", "v1")
+	sha1 := gitCmd(t, work, "rev-parse", "HEAD")
+
+	if err := os.WriteFile(filepath.Join(work, "tofu/apps/a.tf"), []byte("# v2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitCmd(t, work, "add", ".")
+	gitCmd(t, work, "commit", "-m", "v2")
+	sha2 := gitCmd(t, work, "rev-parse", "HEAD")
+
+	store := ledger.NewMemoryStore()
+	etag, err := store.PutHeadCAS(ctx, "apps", &ledger.Head{
+		Stack: "apps", LastMainlineSHA: sha1, LastAppliedSHA: sha1,
+	}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Simulate laptop holding lease while applying sha2.
+	lease, _, err := store.AcquireLease(ctx, "apps", "r_laptop", ledger.Actor{Host: "laptop", Worktree: "main"}, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		time.Sleep(250 * time.Millisecond)
+		_, _ = store.PutHeadCAS(ctx, "apps", &ledger.Head{
+			Stack: "apps", LastMainlineSHA: sha2, LastAppliedSHA: sha2,
+		}, etag)
+		_ = store.ReleaseLease(ctx, "apps", lease.Fence)
+	}()
+
+	cfg := &config.Config{
+		Version:  1,
+		RepoID:   "acme",
+		RepoRoot: work,
+		Ledger:   config.LedgerConfig{Backend: "s3", Bucket: "b"},
+		Stacks: map[string]config.StackConfig{
+			"apps": {Engine: "tofu", Dir: "tofu/apps"},
+		},
+	}
+	orch := &Orchestrator{Cfg: cfg, Store: store, Repo: gitx.Open(work), LeasePollInterval: 10 * time.Millisecond}
+	var buf bytes.Buffer
+	// Notice no fake `tofu` binary is on PATH — if it tried to run tofu, it would fail!
+	if err := orch.RunStacks(ctx, nil, Options{
+		Mode: engine.ModePatch, ForceLocal: true, Changed: true, WaitLease: 2 * time.Second, AutoApprove: true, Out: &buf,
+	}); err != nil {
+		t.Fatalf("expected wait-lease to wait and skip cleanly, got: %v\nlog:\n%s", err, buf.String())
+	}
+	if !strings.Contains(buf.String(), "skipped after waiting for lease") {
+		t.Fatalf("expected skip-after-wait message, got:\n%s", buf.String())
 	}
 }
