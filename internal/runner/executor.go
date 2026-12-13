@@ -234,14 +234,14 @@ func (e *RealExecutor) RunApply(ctx context.Context, req *SubmitMsg, art *engine
 			rec.FailedAddrs = res.FailedAddrs
 		}
 		_ = e.store.PutRunRecord(ctx, req.Stack, rec)
-		_, _, _ = ledger.WriteHeadFenced(ctx, e.store, req.Stack, e.lease.Fence, func(h *ledger.Head) error {
+		_, _, headErr := ledger.WriteHeadFenced(ctx, e.store, req.Stack, e.lease.Fence, func(h *ledger.Head) error {
 			h.Intent = nil
 			h.Engine = e.stack.Engine
 			if art.EngineVersion != "" {
 				h.EngineVersion = art.EngineVersion
 			}
 			h.LastRunID = req.RunID
-			h.LastAppliedSHA = req.BaseSHA
+			h.LastAttemptedSHA = req.BaseSHA
 			h.LastAppliedBy = &req.Actor
 			h.LastAppliedAt = &finishedAt
 			if newStateFP != "" {
@@ -252,25 +252,44 @@ func (e *RealExecutor) RunApply(ctx context.Context, req *SubmitMsg, art *engine
 			} else if req.Mode == engine.ModeReconcile && applyErr == nil {
 				h.Targeted = false
 			}
-			if !req.WIP && applyErr == nil {
-				h.LastMainlineSHA = req.BaseSHA
-				if h.WIP != nil && ((h.WIP.Holder.Host == req.Actor.Host && h.WIP.Holder.Worktree == req.Actor.Worktree) || req.Mode == engine.ModeReconcile) {
-					h.WIP = nil
+			if applyErr != nil {
+				h.RecoveryDebt = fmt.Sprintf("apply failed at %s (run %s)", req.BaseSHA[:min(8, len(req.BaseSHA))], req.RunID)
+			} else {
+				h.RecoveryDebt = ""
+				if !art.Targeted {
+					h.LastConvergedSHA = req.BaseSHA
+					h.LastAppliedSHA = req.BaseSHA
+				} else if h.LastAppliedSHA == "" {
+					h.LastAppliedSHA = req.BaseSHA
 				}
-			} else if req.WIP {
-				wipRef := req.WIPRef
-				if wipRef == "" {
-					wipRef = e.cfg.Git.WIP.RefPrefix + req.Stack
+				if res != nil && res.OutputsSHA256 != "" {
+					h.LiveOutputsSHA256 = res.OutputsSHA256
 				}
-				h.WIP = &ledger.WIPLease{
-					Holder:      req.Actor,
-					SnapshotRef: wipRef,
-					SnapshotSHA: req.WIPSnapshotSHA,
-					TreeID:      req.TreeID,
-					BaseSHA:     req.BaseSHA,
-					Touched:     rec.AppliedAddrs,
-					Since:       finishedAt,
-					ExpiresAt:   finishedAt.Add(e.cfg.Git.WIP.ParsedTTL()),
+				if !req.WIP {
+					if !art.Targeted {
+						h.LastMainlineSHA = req.BaseSHA
+						if res != nil && res.OutputsSHA256 != "" {
+							h.MainlineOutputsSHA256 = res.OutputsSHA256
+						}
+					}
+					if h.WIP != nil && ((h.WIP.Holder.Host == req.Actor.Host && h.WIP.Holder.Worktree == req.Actor.Worktree) || req.Mode == engine.ModeReconcile) {
+						h.WIP = nil
+					}
+				} else {
+					wipRef := req.WIPRef
+					if wipRef == "" {
+						wipRef = e.cfg.Git.WIP.RefPrefix + req.Stack + "/" + req.RunID
+					}
+					h.WIP = &ledger.WIPLease{
+						Holder:      req.Actor,
+						SnapshotRef: wipRef,
+						SnapshotSHA: req.WIPSnapshotSHA,
+						TreeID:      req.TreeID,
+						BaseSHA:     req.BaseSHA,
+						Touched:     rec.AppliedAddrs,
+						Since:       finishedAt,
+						ExpiresAt:   finishedAt.Add(e.cfg.Git.WIP.ParsedTTL()),
+					}
 				}
 			}
 			for _, addr := range rec.AppliedAddrs {
@@ -284,6 +303,9 @@ func (e *RealExecutor) RunApply(ctx context.Context, req *SubmitMsg, art *engine
 			}
 			return nil
 		})
+		if applyErr == nil && headErr != nil {
+			return res, fmt.Errorf("finalize ledger head: %w", headErr)
+		}
 	}
 	return res, applyErr
 }

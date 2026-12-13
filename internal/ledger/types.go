@@ -40,6 +40,14 @@ type WIPLease struct {
 	ExpiresAt   time.Time `json:"expires_at"`
 }
 
+// IsExpired reports whether the WIP lease has exceeded its configured TTL.
+func (w *WIPLease) IsExpired(now time.Time) bool {
+	if w == nil || w.ExpiresAt.IsZero() {
+		return false
+	}
+	return !now.Before(w.ExpiresAt)
+}
+
 // Intent records an in-flight apply before mutation begins (crash safety).
 type Intent struct {
 	RunID     string    `json:"run_id"`
@@ -61,22 +69,52 @@ type ResourceProvenance struct {
 
 // Head is the compact, CAS-updated pointer for a stack (`head.json`).
 type Head struct {
-	RepoID           string                        `json:"repo_id"`
-	Stack            string                        `json:"stack"`
-	Engine           string                        `json:"engine"`
-	EngineVersion    string                        `json:"engine_version,omitempty"`
-	LastFence        uint64                        `json:"last_fence"`
-	LastMainlineSHA  string                        `json:"last_mainline_sha,omitempty"`
-	LastAppliedSHA   string                        `json:"last_applied_sha,omitempty"`
-	LastRunID        string                        `json:"last_run_id,omitempty"`
-	LastAppliedBy    *Actor                        `json:"last_applied_by,omitempty"`
-	LastAppliedAt    *time.Time                    `json:"last_applied_at,omitempty"`
-	StateFingerprint string                        `json:"state_fingerprint,omitempty"`
-	Targeted         bool                          `json:"targeted,omitempty"`
-	Inputs           []InputPin                    `json:"inputs,omitempty"`
-	WIP              *WIPLease                     `json:"wip,omitempty"`
-	Intent           *Intent                       `json:"intent,omitempty"`
-	Resources        map[string]ResourceProvenance `json:"resources,omitempty"`
+	RepoID                  string                        `json:"repo_id"`
+	Stack                   string                        `json:"stack"`
+	Engine                  string                        `json:"engine"`
+	EngineVersion           string                        `json:"engine_version,omitempty"`
+	LastFence               uint64                        `json:"last_fence"`
+	LastMainlineSHA         string                        `json:"last_mainline_sha,omitempty"`
+	LastConvergedSHA        string                        `json:"last_converged_sha,omitempty"`
+	LastAttemptedSHA        string                        `json:"last_attempted_sha,omitempty"`
+	LastAppliedSHA          string                        `json:"last_applied_sha,omitempty"`
+	LastRunID               string                        `json:"last_run_id,omitempty"`
+	LastAppliedBy           *Actor                        `json:"last_applied_by,omitempty"`
+	LastAppliedAt           *time.Time                    `json:"last_applied_at,omitempty"`
+	StateFingerprint        string                        `json:"state_fingerprint,omitempty"`
+	LiveOutputsSHA256       string                        `json:"live_outputs_sha256,omitempty"`
+	MainlineOutputsSHA256   string                        `json:"mainline_outputs_sha256,omitempty"`
+	ConsumedUpstreamOutputs map[string]string             `json:"consumed_upstream_outputs,omitempty"`
+	RecoveryDebt            string                        `json:"recovery_debt,omitempty"`
+	Targeted                bool                          `json:"targeted,omitempty"`
+	Inputs                  []InputPin                    `json:"inputs,omitempty"`
+	WIP                     *WIPLease                     `json:"wip,omitempty"`
+	Intent                  *Intent                       `json:"intent,omitempty"`
+	Resources               map[string]ResourceProvenance `json:"resources,omitempty"`
+}
+
+// ConvergedSHA returns the last successfully converged revision (falling back to LastAppliedSHA
+// for ledger heads written before LastConvergedSHA was introduced).
+func (h *Head) ConvergedSHA() string {
+	if h == nil {
+		return ""
+	}
+	if h.LastConvergedSHA != "" {
+		return h.LastConvergedSHA
+	}
+	return h.LastAppliedSHA
+}
+
+// OutputsDivergedFromMainline reports whether the stack's live outputs differ from
+// (or have an unknown baseline relative to) its last converged mainline outputs.
+func (h *Head) OutputsDivergedFromMainline() bool {
+	if h == nil {
+		return true
+	}
+	if h.LiveOutputsSHA256 == "" || h.MainlineOutputsSHA256 == "" {
+		return true
+	}
+	return h.LiveOutputsSHA256 != h.MainlineOutputsSHA256
 }
 
 // RedactedChange is a secret-free summary of one planned/applied resource action.

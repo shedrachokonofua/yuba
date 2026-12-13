@@ -53,6 +53,9 @@ type tofuPlanJSON struct {
 			} `json:"importing"`
 		} `json:"change"`
 	} `json:"resource_changes"`
+	OutputChanges map[string]struct {
+		Actions []string `json:"actions"`
+	} `json:"output_changes"`
 }
 
 // ParseTofuPlanJSON converts `tofu show -json` output into a strictly redacted PlanSummary.
@@ -99,7 +102,40 @@ func ParseTofuPlanJSON(raw []byte) (*PlanSummary, error) {
 			Actions: rc.Change.Actions,
 		})
 	}
+	for _, oc := range pj.OutputChanges {
+		if classifyActions(oc.Actions) != "no-op" {
+			sum.HasOutputChanges = true
+			break
+		}
+	}
 	return sum, nil
+}
+
+// HashOutputs returns a canonical SHA-256 fingerprint of the stack's live OpenTofu outputs
+// without retaining or persisting any output values.
+func (t *TofuAdapter) HashOutputs(ctx context.Context, st config.StackConfig, workDir string, env map[string]string) (string, error) {
+	stackDir := filepath.Join(workDir, st.Dir)
+	cmd := exec.CommandContext(ctx, "tofu", "output", "-json")
+	cmd.Dir = stackDir
+	cmd.Env = append(os.Environ(), mergeEnv(env)...)
+	out, err := cmd.Output()
+	if err != nil {
+		return "", err
+	}
+	trimmed := bytes.TrimSpace(out)
+	if len(trimmed) == 0 {
+		trimmed = []byte("{}")
+	}
+	var parsed any
+	if err := json.Unmarshal(trimmed, &parsed); err != nil {
+		return "", fmt.Errorf("parse tofu output -json: %w", err)
+	}
+	canonical, err := json.Marshal(parsed)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(canonical)
+	return hex.EncodeToString(sum[:]), nil
 }
 
 // ParseTofuApplyJSON parses line-delimited `tofu apply -json` events and extracts
@@ -353,9 +389,16 @@ func (t *TofuAdapter) Apply(ctx context.Context, st config.StackConfig, art *Pla
 	opts.Tracker.Set(nil)
 
 	applied, failed := ParseTofuApplyJSON(&buf)
+	var outHash string
+	if runErr == nil {
+		if h, herr := t.HashOutputs(ctx, st, opts.WorkDir, opts.Env); herr == nil {
+			outHash = h
+		}
+	}
 	return &ApplyResult{
-		AppliedAddrs: applied,
-		FailedAddrs:  failed,
-		Err:          runErr,
+		AppliedAddrs:  applied,
+		FailedAddrs:   failed,
+		OutputsSHA256: outHash,
+		Err:           runErr,
 	}, runErr
 }

@@ -32,16 +32,25 @@ type PlanArtifact struct {
 
 // PlanSummary is ALWAYS redacted—zero secret attribute values ever cross this boundary.
 type PlanSummary struct {
-	Add           int                     `json:"add"`
-	Change        int                     `json:"change"`
-	Destroy       int                     `json:"destroy"`
-	Replace       int                     `json:"replace"`
-	Forget        int                     `json:"forget"`
-	HasStructural bool                    `json:"has_structural"`
-	StructuralWhy []string                `json:"structural_reasons,omitempty"`
-	Changes       []ledger.RedactedChange `json:"changes,omitempty"`
-	PlanSHA256    string                  `json:"plan_sha256,omitempty"`
-	PreviewOnly   bool                    `json:"preview_only,omitempty"` // true for Ansible
+	Add              int                     `json:"add"`
+	Change           int                     `json:"change"`
+	Destroy          int                     `json:"destroy"`
+	Replace          int                     `json:"replace"`
+	Forget           int                     `json:"forget"`
+	HasStructural    bool                    `json:"has_structural"`
+	HasOutputChanges bool                    `json:"has_output_changes,omitempty"`
+	StructuralWhy    []string                `json:"structural_reasons,omitempty"`
+	Changes          []ledger.RedactedChange `json:"changes,omitempty"`
+	PlanSHA256       string                  `json:"plan_sha256,omitempty"`
+	PreviewOnly      bool                    `json:"preview_only,omitempty"` // true for Ansible
+}
+
+// IsNoOp reports whether the plan makes zero resource, structural, or output changes.
+func (s *PlanSummary) IsNoOp() bool {
+	if s == nil {
+		return true
+	}
+	return len(s.Changes) == 0 && !s.HasOutputChanges && !s.HasStructural
 }
 
 type PlanOptions struct {
@@ -63,9 +72,16 @@ type ApplyOptions struct {
 }
 
 type ApplyResult struct {
-	AppliedAddrs []string
-	FailedAddrs  []string
-	Err          error
+	AppliedAddrs  []string
+	FailedAddrs   []string
+	OutputsSHA256 string
+	Err           error
+}
+
+// OutputsHasher is optionally implemented by adapters that expose stack outputs
+// (such as OpenTofu) so yuba can track canonical output fingerprints without storing values.
+type OutputsHasher interface {
+	HashOutputs(ctx context.Context, st config.StackConfig, workDir string, env map[string]string) (string, error)
 }
 
 type GatePolicy struct {

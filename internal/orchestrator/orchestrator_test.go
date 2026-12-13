@@ -159,12 +159,12 @@ esac
 	}); err != nil {
 		t.Fatalf("WIP apply failed: %v\n%s", err, wipOut.String())
 	}
-	if !strings.Contains(wipOut.String(), "refs/yuba/wip/main") {
-		t.Fatalf("expected WIP snapshot notice, got:\n%s", wipOut.String())
+	if !strings.Contains(wipOut.String(), "refs/yuba/wip/main/") {
+		t.Fatalf("expected per-run WIP snapshot notice, got:\n%s", wipOut.String())
 	}
 	h, _, err := store.GetHead(ctx, "main")
-	if err != nil || h.WIP == nil || h.WIP.SnapshotRef != "refs/yuba/wip/main" {
-		t.Fatalf("expected active WIP lease in ledger head, got: %+v err=%v", h, err)
+	if err != nil || h.WIP == nil || !strings.HasPrefix(h.WIP.SnapshotRef, "refs/yuba/wip/main/r_") {
+		t.Fatalf("expected active WIP lease with per-run ref in ledger head, got: %+v err=%v", h, err)
 	}
 }
 
@@ -315,7 +315,7 @@ func TestWaitLeaseSkipsWhenHolderAppliesHEAD(t *testing.T) {
 	}
 }
 
-func TestFeatureBranchWIPGuardSkipWIPAndAutoClear(t *testing.T) {
+func TestFeatureBranchWIPOutputHashDAGDeferAndExpiry(t *testing.T) {
 	ctx := context.Background()
 
 	binDir := t.TempDir()
@@ -328,9 +328,26 @@ case "$cmd" in
     for a in "$@"; do case "$a" in -out=*) echo "PLAN" > "${a#-out=}" ;; esac; done
     ;;
   show)
-    echo '{"resource_changes":[{"address":"helm_release.api","type":"helm_release","change":{"actions":["update"]}}]}'
+    if [ "${FAKE_NOOP:-0}" = "1" ]; then
+      echo '{"resource_changes":[]}'
+    elif [ "${FAKE_OUTPUT_ONLY:-0}" = "1" ]; then
+      echo '{"resource_changes":[],"output_changes":{"ns":{"actions":["update"]}}}'
+    else
+      echo '{"resource_changes":[{"address":"helm_release.api","type":"helm_release","change":{"actions":["update"]}}]}'
+    fi
+    ;;
+  output)
+    if [ -n "${FAKE_OUTPUTS:-}" ]; then
+      printf '%s\n' "$FAKE_OUTPUTS"
+    else
+      printf '{"ns":{"value":"v1"}}\n'
+    fi
     ;;
   apply)
+    if [ "${FAKE_APPLY_FAIL:-0}" = "1" ]; then
+      echo '{"type":"apply_errored","hook":{"resource":{"addr":"helm_release.api"}}}'
+      exit 1
+    fi
     echo '{"type":"apply_complete","hook":{"resource":{"addr":"helm_release.api"}}}'
     ;;
 esac
@@ -358,7 +375,6 @@ esac
 	gitCmd(t, workFeat, "add", ".")
 	gitCmd(t, workFeat, "commit", "-m", "v1")
 	gitCmd(t, workFeat, "push", "-u", "origin", "main")
-	shaMain1 := gitCmd(t, workFeat, "rev-parse", "HEAD")
 
 	gitCmd(t, workCI, "clone", bare, ".")
 
@@ -372,7 +388,7 @@ esac
 			Git: config.GitConfig{
 				Remote:   "origin",
 				Mainline: "main",
-				WIP:      config.WIPConfig{RefPrefix: "refs/yuba/wip/"},
+				WIP:      config.WIPConfig{RefPrefix: "refs/yuba/wip/", TTL: "24h"},
 			},
 			Defaults: config.DefaultsConfig{Approval: "auto"},
 			Stacks: map[string]config.StackConfig{
@@ -383,16 +399,18 @@ esac
 		return &Orchestrator{Cfg: cfg, Store: store, Repo: gitx.Open(dir)}
 	}
 
-	// Seed baseline mainline apply at v1.
-	for _, s := range []string{"platform", "apps"} {
-		if _, err := store.PutHeadCAS(ctx, s, &ledger.Head{
-			Stack: s, LastMainlineSHA: shaMain1, LastAppliedSHA: shaMain1,
-		}, ""); err != nil {
-			t.Fatal(err)
-		}
+	// 1. Baseline mainline apply records LiveOutputsSHA256 == MainlineOutputsSHA256.
+	if err := makeOrch(workCI).RunStacks(ctx, []string{"platform", "apps"}, Options{
+		Mode: engine.ModePatch, ForceLocal: true, AutoApprove: true, Out: &bytes.Buffer{},
+	}); err != nil {
+		t.Fatalf("baseline apply failed: %v", err)
+	}
+	phBase, _, _ := store.GetHead(ctx, "platform")
+	if phBase.LiveOutputsSHA256 == "" || phBase.LiveOutputsSHA256 != phBase.MainlineOutputsSHA256 {
+		t.Fatalf("expected matching output hashes after baseline, got live=%s mainline=%s", phBase.LiveOutputsSHA256, phBase.MainlineOutputsSHA256)
 	}
 
-	// 1. Feature branch pushes to origin/feat-otel (NOT origin/main) and applies `platform`.
+	// 2. Feature branch applies `platform` WITH IDENTICAL OUTPUTS -> WIP set, outputs still match mainline.
 	gitCmd(t, workFeat, "checkout", "-b", "feat-otel")
 	if err := os.WriteFile(filepath.Join(workFeat, "tofu/platform/a.tf"), []byte("# feat-otel\n"), 0o644); err != nil {
 		t.Fatal(err)
@@ -400,25 +418,20 @@ esac
 	gitCmd(t, workFeat, "add", ".")
 	gitCmd(t, workFeat, "commit", "-m", "feat-otel")
 	gitCmd(t, workFeat, "push", "-u", "origin", "feat-otel")
-	shaFeat := gitCmd(t, workFeat, "rev-parse", "HEAD")
 
-	var featOut bytes.Buffer
 	if err := makeOrch(workFeat).RunStacks(ctx, []string{"platform"}, Options{
-		Mode: engine.ModePatch, ForceLocal: true, AutoApprove: true, Out: &featOut,
+		Mode: engine.ModePatch, ForceLocal: true, AutoApprove: true, Out: &bytes.Buffer{},
 	}); err != nil {
-		t.Fatalf("feature branch apply failed: %v\n%s", err, featOut.String())
+		t.Fatalf("feature branch apply failed: %v", err)
+	}
+	phWIP, _, _ := store.GetHead(ctx, "platform")
+	if phWIP.WIP == nil || !strings.HasPrefix(phWIP.WIP.SnapshotRef, "refs/yuba/wip/platform/r_") {
+		t.Fatalf("expected immutable per-run WIP ref, got: %+v", phWIP.WIP)
 	}
 
-	// Must have recorded WIP even though commit was pushed to origin/feat-otel!
-	ph, _, err := store.GetHead(ctx, "platform")
-	if err != nil || ph.WIP == nil {
-		t.Fatalf("expected pushed feature-branch apply to set WIP lease, got: %+v err=%v", ph, err)
-	}
-	if ph.LastMainlineSHA != shaMain1 || ph.LastAppliedSHA != shaFeat {
-		t.Fatalf("unexpected SHAs: mainline=%s applied=%s", ph.LastMainlineSHA, ph.LastAppliedSHA)
-	}
-
-	// 2. Another commit lands on `main` touching `apps`.
+	// 3. Commit lands on main touching `apps`. With --defer-wip:
+	//    - `platform` is deferred (ErrWIPDeferred -> exit 2),
+	//    - `apps` STILL APPLIES because `platform` WIP outputs match mainline!
 	if err := os.WriteFile(filepath.Join(workCI, "tofu/apps/b.tf"), []byte("# v2 apps\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -427,65 +440,112 @@ esac
 	gitCmd(t, workCI, "push", "origin", "main")
 	shaMain2 := gitCmd(t, workCI, "rev-parse", "HEAD")
 
-	// 3. Without --skip-wip, running from `main` is blocked by ErrWIPBlocked.
-	err = makeOrch(workCI).RunStacks(ctx, []string{"platform"}, Options{
-		Mode: engine.ModePatch, ForceLocal: true, AutoApprove: true, Out: &bytes.Buffer{},
-	})
-	if err == nil || !errors.Is(err, ErrWIPBlocked) {
-		t.Fatalf("expected ErrWIPBlocked on WIP-held platform, got: %v", err)
-	}
-
-	// 4. Even if head.WIP were nil (legacy remote runner head), unmerged LastAppliedSHA still blocks!
-	_, etag, _ := store.GetHead(ctx, "platform")
-	phLegacy := *ph
-	phLegacy.WIP = nil
-	if _, err := store.PutHeadCAS(ctx, "platform", &phLegacy, etag); err != nil {
-		t.Fatal(err)
-	}
-	err = makeOrch(workCI).RunStacks(ctx, []string{"platform"}, Options{
-		Mode: engine.ModePatch, ForceLocal: true, AutoApprove: true, Out: &bytes.Buffer{},
-	})
-	if err == nil || !errors.Is(err, ErrWIPBlocked) {
-		t.Fatalf("expected ErrWIPBlocked for unmerged LastAppliedSHA, got: %v", err)
-	}
-
-	// Restore WIP and verify --skip-wip skips `platform` and applies `apps` cleanly!
-	_, etag, _ = store.GetHead(ctx, "platform")
-	if _, err := store.PutHeadCAS(ctx, "platform", ph, etag); err != nil {
-		t.Fatal(err)
-	}
 	var ciOut bytes.Buffer
-	if err := makeOrch(workCI).RunStacks(ctx, []string{"platform", "apps"}, Options{
-		Mode: engine.ModePatch, ForceLocal: true, SkipWIP: true, AutoApprove: true, Out: &ciOut,
-	}); err != nil {
-		t.Fatalf("expected --skip-wip to skip platform and apply apps, got: %v\n%s", err, ciOut.String())
-	}
-	if !strings.Contains(ciOut.String(), "skipped (--skip-wip)") {
-		t.Fatalf("expected skip-wip notice in output:\n%s", ciOut.String())
+	err := makeOrch(workCI).RunStacks(ctx, []string{"platform", "apps"}, Options{
+		Mode: engine.ModePatch, ForceLocal: true, DeferWIP: true, AutoApprove: true, Out: &ciOut,
+	})
+	if !errors.Is(err, ErrWIPDeferred) || errors.Is(err, ErrWIPExpired) {
+		t.Fatalf("expected ErrWIPDeferred (exit 2), got: %v\n%s", err, ciOut.String())
 	}
 	ah, _, _ := store.GetHead(ctx, "apps")
 	if ah.LastMainlineSHA != shaMain2 {
-		t.Fatalf("expected apps LastMainlineSHA=%s, got %s", shaMain2, ah.LastMainlineSHA)
+		t.Fatalf("expected apps to apply despite platform WIP with matching outputs, got mainline=%s want=%s\n%s", ah.LastMainlineSHA, shaMain2, ciOut.String())
 	}
 
-	// 5. Merge feat-otel into main (non-FF merge commit!) -> WIP auto-clears and platform converges!
+	// 4. Now feature branch mutates `platform` OUTPUTS -> `apps` MUST BE DEFERRED TOO!
+	t.Setenv("FAKE_OUTPUTS", `{"ns":{"value":"v2-experimental"}}`)
+	if err := makeOrch(workFeat).RunStacks(ctx, []string{"platform"}, Options{
+		Mode: engine.ModePatch, ForceLocal: true, AutoApprove: true, Out: &bytes.Buffer{},
+	}); err != nil {
+		t.Fatalf("feature branch divergent-output apply failed: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(workCI, "tofu/apps/b.tf"), []byte("# v3 apps\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitCmd(t, workCI, "add", ".")
+	gitCmd(t, workCI, "commit", "-m", "v3 apps")
+	gitCmd(t, workCI, "push", "origin", "main")
+
+	ciOut.Reset()
+	err = makeOrch(workCI).RunStacks(ctx, []string{"platform", "apps"}, Options{
+		Mode: engine.ModePatch, ForceLocal: true, DeferWIP: true, AutoApprove: true, Out: &ciOut,
+	})
+	if !errors.Is(err, ErrWIPDeferred) {
+		t.Fatalf("expected ErrWIPDeferred, got: %v", err)
+	}
+	ah2, _, _ := store.GetHead(ctx, "apps")
+	if ah2.LastMainlineSHA != shaMain2 {
+		t.Fatalf("expected apps to be deferred when platform WIP outputs diverged, but it advanced to %s\n%s", ah2.LastMainlineSHA, ciOut.String())
+	}
+
+	// 5. Expired WIP (>24h) MUST escalate to ErrWIPExpired (exit 1), NEVER exit 2!
+	phExp, etag, _ := store.GetHead(ctx, "platform")
+	phExp.WIP.ExpiresAt = time.Now().UTC().Add(-time.Hour)
+	if _, err := store.PutHeadCAS(ctx, "platform", phExp, etag); err != nil {
+		t.Fatal(err)
+	}
+	err = makeOrch(workCI).RunStacks(ctx, []string{"platform"}, Options{
+		Mode: engine.ModePatch, ForceLocal: true, DeferWIP: true, AutoApprove: true, Out: &bytes.Buffer{},
+	})
+	if !errors.Is(err, ErrWIPExpired) {
+		t.Fatalf("expected ErrWIPExpired on expired WIP lease, got: %v", err)
+	}
+
+	// 6. Merge feat-otel into main -> WIP auto-clears and both stacks converge!
 	gitCmd(t, workCI, "fetch", "origin", "feat-otel")
 	gitCmd(t, workCI, "merge", "--no-ff", "-m", "merge feat-otel", "origin/feat-otel")
 	gitCmd(t, workCI, "push", "origin", "main")
-	shaMain3 := gitCmd(t, workCI, "rev-parse", "HEAD")
+	shaMain4 := gitCmd(t, workCI, "rev-parse", "HEAD")
 
-	var mergeOut bytes.Buffer
-	if err := makeOrch(workCI).RunStacks(ctx, []string{"platform"}, Options{
-		Mode: engine.ModePatch, ForceLocal: true, SkipWIP: true, AutoApprove: true, Out: &mergeOut,
+	if err := makeOrch(workCI).RunStacks(ctx, []string{"platform", "apps"}, Options{
+		Mode: engine.ModePatch, ForceLocal: true, DeferWIP: true, AutoApprove: true, Out: &bytes.Buffer{},
 	}); err != nil {
-		t.Fatalf("expected merged feature branch to auto-clear WIP and apply, got: %v\n%s", err, mergeOut.String())
+		t.Fatalf("expected clean convergence after merge, got: %v", err)
 	}
 	phFinal, _, _ := store.GetHead(ctx, "platform")
-	if phFinal.WIP != nil {
-		t.Fatalf("expected WIP to be cleared after mainline merge, got: %+v", phFinal.WIP)
+	if phFinal.WIP != nil || phFinal.LastMainlineSHA != shaMain4 {
+		t.Fatalf("expected WIP cleared and mainline=%s, got wip=%+v mainline=%s", shaMain4, phFinal.WIP, phFinal.LastMainlineSHA)
 	}
-	if phFinal.LastMainlineSHA != shaMain3 {
-		t.Fatalf("expected platform LastMainlineSHA=%s, got %s", shaMain3, phFinal.LastMainlineSHA)
+
+	// 7. Failed apply sets RecoveryDebt and does NOT advance LastConvergedSHA -> --changed still selects it!
+	if err := os.WriteFile(filepath.Join(workCI, "tofu/apps/b.tf"), []byte("# v4 broken\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitCmd(t, workCI, "add", ".")
+	gitCmd(t, workCI, "commit", "-m", "v4 broken")
+	gitCmd(t, workCI, "push", "origin", "main")
+	shaMain5 := gitCmd(t, workCI, "rev-parse", "HEAD")
+
+	t.Setenv("FAKE_APPLY_FAIL", "1")
+	if err := makeOrch(workCI).RunStacks(ctx, []string{"apps"}, Options{
+		Mode: engine.ModePatch, ForceLocal: true, AutoApprove: true, Out: &bytes.Buffer{},
+	}); err == nil {
+		t.Fatalf("expected apply error")
+	}
+	ahFailed, _, _ := store.GetHead(ctx, "apps")
+	if ahFailed.LastAttemptedSHA != shaMain5 || ahFailed.ConvergedSHA() == shaMain5 || ahFailed.RecoveryDebt == "" {
+		t.Fatalf("failed apply must record attempt+debt without advancing converged SHA: %+v", ahFailed)
+	}
+	sel, err := makeOrch(workCI).SelectChangedStacks(ctx, []string{"apps"}, false, &bytes.Buffer{})
+	if err != nil || len(sel) != 1 || sel[0] != "apps" {
+		t.Fatalf("expected --changed to re-select failed stack, got %v err=%v", sel, err)
+	}
+
+	// 8. Verified no-op (0 changes + 0 output changes) DOES converge ledger & clear RecoveryDebt!
+	t.Setenv("FAKE_APPLY_FAIL", "0")
+	t.Setenv("FAKE_NOOP", "1")
+	if err := makeOrch(workCI).RunStacks(ctx, []string{"apps"}, Options{
+		Mode: engine.ModePatch, ForceLocal: true, AutoApprove: true, Out: &bytes.Buffer{},
+	}); err != nil {
+		t.Fatalf("verified no-op failed: %v", err)
+	}
+	ahNoop, _, _ := store.GetHead(ctx, "apps")
+	if ahNoop.ConvergedSHA() != shaMain5 || ahNoop.RecoveryDebt != "" {
+		t.Fatalf("expected verified no-op to advance converged SHA and clear debt, got %+v", ahNoop)
+	}
+	sel, err = makeOrch(workCI).SelectChangedStacks(ctx, []string{"apps"}, false, &bytes.Buffer{})
+	if err != nil || len(sel) != 0 {
+		t.Fatalf("expected --changed to skip after verified no-op convergence, got %v err=%v", sel, err)
 	}
 }
 

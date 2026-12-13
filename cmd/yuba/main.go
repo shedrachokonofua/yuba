@@ -30,6 +30,9 @@ func main() {
 
 	if err := newRootCmd().ExecuteContext(ctx); err != nil {
 		fmt.Fprintf(os.Stderr, "yuba: %v\n", err)
+		if errors.Is(err, orchestrator.ErrWIPDeferred) && !errors.Is(err, orchestrator.ErrWIPExpired) {
+			os.Exit(2)
+		}
 		os.Exit(1)
 	}
 }
@@ -165,7 +168,7 @@ stacks:
 
 	// yuba plan [stack...]
 	{
-		var fast, local, remote, changed, skipLocal, skipWIP, ignoreTTL bool
+		var fast, local, remote, changed, skipLocal, deferWIP, ignoreTTL bool
 		var targets []string
 		c := &cobra.Command{
 			Use:   "plan [stack...]",
@@ -178,7 +181,7 @@ stacks:
 				orch := &orchestrator.Orchestrator{Cfg: cfg, Store: store, Repo: repo}
 				return orch.RunStacks(cmd.Context(), args, orchestrator.Options{
 					Mode: engine.ModePlan, Fast: fast, Targets: targets, ForceLocal: local, ForceRemote: remote,
-					Changed: changed, SkipLocal: skipLocal, SkipWIP: skipWIP,
+					Changed: changed, SkipLocal: skipLocal, DeferWIP: deferWIP,
 					IgnoreTTL: ignoreTTL, Out: cmd.OutOrStdout(), In: cmd.InOrStdin(),
 				})
 			},
@@ -187,16 +190,16 @@ stacks:
 		c.Flags().StringSliceVar(&targets, "target", nil, "limit plan to specific resource address(es)")
 		c.Flags().BoolVar(&local, "local", false, "run locally (ignore configured remote runner)")
 		c.Flags().BoolVar(&remote, "remote", false, "require remote runner execution")
-		c.Flags().BoolVar(&changed, "changed", false, "only run stacks with changes since their ledger applied SHA")
+		c.Flags().BoolVar(&changed, "changed", false, "only run stacks with changes since their ledger converged SHA")
 		c.Flags().BoolVar(&skipLocal, "skip-local", false, "skip stacks pinned to run: local")
-		c.Flags().BoolVar(&skipWIP, "skip-wip", false, "skip stacks held by another worktree's WIP or unmerged branch apply")
+		c.Flags().BoolVar(&deferWIP, "defer-wip", false, "defer stacks held by active WIP (exit 2; expired WIP escalates to exit 1)")
 		c.Flags().BoolVar(&ignoreTTL, "ignore-ttl", false, "bypass credential TTL check")
 		root.AddCommand(c)
 	}
 
 	// yuba apply [stack...]
 	{
-		var fast, local, remote, changed, skipLocal, skipWIP, take, ignoreTTL, yes bool
+		var fast, local, remote, changed, skipLocal, deferWIP, take, ignoreTTL, yes bool
 		var waitLease time.Duration
 		var targets, allowAddrs, ackRevert []string
 		c := &cobra.Command{
@@ -210,7 +213,7 @@ stacks:
 				orch := &orchestrator.Orchestrator{Cfg: cfg, Store: store, Repo: repo}
 				return orch.RunStacks(cmd.Context(), args, orchestrator.Options{
 					Mode: engine.ModePatch, Fast: fast, Targets: targets, ForceLocal: local, ForceRemote: remote,
-					Changed: changed, SkipLocal: skipLocal, SkipWIP: skipWIP, WaitLease: waitLease,
+					Changed: changed, SkipLocal: skipLocal, DeferWIP: deferWIP, WaitLease: waitLease,
 					AllowAddrs: allowAddrs, AckRevert: ackRevert, TakeWIP: take, IgnoreTTL: ignoreTTL,
 					AutoApprove: yes, Out: cmd.OutOrStdout(), In: cmd.InOrStdin(),
 				})
@@ -220,9 +223,9 @@ stacks:
 		c.Flags().StringSliceVar(&targets, "target", nil, "limit apply to specific resource address(es) (marks stack targeted)")
 		c.Flags().BoolVar(&local, "local", false, "run locally (break-glass)")
 		c.Flags().BoolVar(&remote, "remote", false, "require remote runner execution")
-		c.Flags().BoolVar(&changed, "changed", false, "only run stacks with changes since their ledger applied SHA")
+		c.Flags().BoolVar(&changed, "changed", false, "only run stacks with changes since their ledger converged SHA")
 		c.Flags().BoolVar(&skipLocal, "skip-local", false, "skip stacks pinned to run: local")
-		c.Flags().BoolVar(&skipWIP, "skip-wip", false, "skip stacks held by another worktree's WIP or unmerged branch apply")
+		c.Flags().BoolVar(&deferWIP, "defer-wip", false, "defer stacks held by active WIP and exit 2 (expired WIP escalates to exit 1)")
 		c.Flags().DurationVar(&waitLease, "wait-lease", 0, "wait up to this duration for an active stack lease to clear (e.g. 10m)")
 		c.Flags().StringSliceVar(&allowAddrs, "allow", nil, "explicitly allow delete/replace on resource address")
 		c.Flags().StringSliceVar(&ackRevert, "ack-revert", nil, "explicitly acknowledge reverting mainline changes")
@@ -234,7 +237,7 @@ stacks:
 
 	// yuba reconcile [stack...]
 	{
-		var local, remote, changed, skipLocal, skipWIP, ignoreTTL, yes bool
+		var local, remote, changed, skipLocal, deferWIP, ignoreTTL, yes bool
 		var waitLease time.Duration
 		c := &cobra.Command{
 			Use:   "reconcile [stack...]",
@@ -247,63 +250,102 @@ stacks:
 				orch := &orchestrator.Orchestrator{Cfg: cfg, Store: store, Repo: repo}
 				return orch.RunStacks(cmd.Context(), args, orchestrator.Options{
 					Mode: engine.ModeReconcile, ForceLocal: local, ForceRemote: remote,
-					Changed: changed, SkipLocal: skipLocal, SkipWIP: skipWIP, WaitLease: waitLease,
+					Changed: changed, SkipLocal: skipLocal, DeferWIP: deferWIP, WaitLease: waitLease,
 					IgnoreTTL: ignoreTTL, AutoApprove: yes, Out: cmd.OutOrStdout(), In: cmd.InOrStdin(),
 				})
 			},
 		}
 		c.Flags().BoolVar(&local, "local", false, "run locally")
 		c.Flags().BoolVar(&remote, "remote", false, "require remote runner")
-		c.Flags().BoolVar(&changed, "changed", false, "only run stacks with changes since their ledger applied SHA")
+		c.Flags().BoolVar(&changed, "changed", false, "only run stacks with changes since their ledger converged SHA")
 		c.Flags().BoolVar(&skipLocal, "skip-local", false, "skip stacks pinned to run: local")
-		c.Flags().BoolVar(&skipWIP, "skip-wip", false, "skip stacks held by another worktree's WIP or unmerged branch apply")
+		c.Flags().BoolVar(&deferWIP, "defer-wip", false, "defer stacks held by active WIP and exit 2 (expired WIP escalates to exit 1)")
 		c.Flags().DurationVar(&waitLease, "wait-lease", 0, "wait up to this duration for an active stack lease to clear (e.g. 10m)")
 		c.Flags().BoolVar(&ignoreTTL, "ignore-ttl", false, "bypass credential TTL check")
 		c.Flags().BoolVar(&yes, "yes", false, "auto-approve")
 		root.AddCommand(c)
 	}
 
-	// yuba status
-	root.AddCommand(&cobra.Command{
-		Use:   "status",
-		Short: "Overview of all stacks, mainline SHAs, active leases, WIP, and drift",
-		RunE: func(cmd *cobra.Command, args []string) error {
-			cfg, store, _, err := loadAll(cmd.Context())
-			if err != nil {
-				return err
-			}
-			tw := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 2, 2, ' ', 0)
-			fmt.Fprintln(tw, "STACK\tENGINE\tMAINLINE\tAPPLIED\tLEASE\tWIP / DEBT")
-			now := time.Now().UTC()
-			for _, name := range cfg.StackNames() {
-				st := cfg.Stacks[name]
-				head, _, err := store.GetHead(cmd.Context(), name)
-				if errors.Is(err, ledger.ErrNotFound) {
-					head = &ledger.Head{}
-				} else if err != nil {
+	// yuba status [--why]
+	{
+		var why bool
+		statusCmd := &cobra.Command{
+			Use:   "status",
+			Short: "Overview of all stacks, mainline SHAs, active leases, WIP, and drift",
+			RunE: func(cmd *cobra.Command, args []string) error {
+				cfg, store, repo, err := loadAll(cmd.Context())
+				if err != nil {
 					return err
 				}
-				var activeLease *ledger.Lease
-				if l, _, lerr := store.GetLease(cmd.Context(), name); lerr == nil && now.Before(l.ExpiresAt) {
-					activeLease = l
-				}
-				var liveFP string
-				if activeLease == nil && st.StateKey != "" && head.StateFingerprint != "" {
-					sb := st.StateBucket
-					if sb == "" {
-						sb = cfg.Ledger.Bucket
+				mainlineSHA, _ := repo.MainlineSHA(cmd.Context(), cfg.Git.Remote, cfg.Git.Mainline)
+				heads := map[string]*ledger.Head{}
+				for _, name := range cfg.StackNames() {
+					head, _, herr := store.GetHead(cmd.Context(), name)
+					if errors.Is(herr, ledger.ErrNotFound) {
+						head = &ledger.Head{}
+					} else if herr != nil {
+						return herr
 					}
-					if fp, ferr := store.HeadObjectFingerprint(cmd.Context(), sb, st.StateKey); ferr == nil {
-						liveFP = fp
+					heads[name] = head
+				}
+
+				tw := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 2, 2, ' ', 0)
+				fmt.Fprintln(tw, "STACK\tENGINE\tMAINLINE\tAPPLIED\tLEASE\tSTATUS")
+				now := time.Now().UTC()
+				var notes []string
+				for _, name := range cfg.StackNames() {
+					st := cfg.Stacks[name]
+					head := heads[name]
+					var activeLease *ledger.Lease
+					if l, _, lerr := store.GetLease(cmd.Context(), name); lerr == nil && now.Before(l.ExpiresAt) {
+						activeLease = l
+					}
+					var liveFP string
+					if activeLease == nil && st.StateKey != "" && head.StateFingerprint != "" {
+						sb := st.StateBucket
+						if sb == "" {
+							sb = cfg.Ledger.Bucket
+						}
+						if fp, ferr := store.HeadObjectFingerprint(cmd.Context(), sb, st.StateKey); ferr == nil {
+							liveFP = fp
+						}
+					}
+					appliedMerged := false
+					if mainlineSHA != "" && head.LastAppliedSHA != "" && head.LastAppliedSHA != head.LastMainlineSHA {
+						if ok, aerr := repo.IsAncestor(cmd.Context(), head.LastAppliedSHA, mainlineSHA); aerr == nil && ok {
+							appliedMerged = true
+						}
+					}
+					var deferredBy string
+					for _, dep := range st.DependsOn {
+						dh := heads[dep]
+						if dh != nil && dh.WIP != nil && dh.OutputsDivergedFromMainline() {
+							deferredBy = dep
+							break
+						}
+					}
+					appliedStr, leaseStr, statusStr, whyNote := formatStatusRow(name, head, activeLease, liveFP, appliedMerged, deferredBy, now)
+					fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n",
+						name, st.Engine, short(head.LastMainlineSHA), appliedStr, leaseStr, statusStr)
+					if why && whyNote != "" {
+						notes = append(notes, whyNote)
 					}
 				}
-				appliedStr, leaseStr, wipStr := formatStatusColumns(head, activeLease, liveFP, now)
-				fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n",
-					name, st.Engine, short(head.LastMainlineSHA), appliedStr, leaseStr, wipStr)
-			}
-			return tw.Flush()
-		},
-	})
+				if err := tw.Flush(); err != nil {
+					return err
+				}
+				if len(notes) > 0 {
+					fmt.Fprintln(cmd.OutOrStdout(), "")
+					for _, n := range notes {
+						fmt.Fprintln(cmd.OutOrStdout(), n)
+					}
+				}
+				return nil
+			},
+		}
+		statusCmd.Flags().BoolVar(&why, "why", false, "explain non-converged stacks and recovery actions")
+		root.AddCommand(statusCmd)
+	}
 
 	// yuba resume [stack]
 	root.AddCommand(&cobra.Command{
@@ -363,6 +405,32 @@ stacks:
 				_ = repo.DeleteRemoteRef(cmd.Context(), cfg.Git.Remote, ref)
 			}
 			fmt.Fprintf(cmd.OutOrStdout(), "✓ cleared WIP lease for %s\n", stackName)
+			return nil
+		},
+	})
+	wipCmd.AddCommand(&cobra.Command{
+		Use:   "renew <stack>",
+		Short: "Extend an active or expired WIP lease by the configured WIP TTL",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			cfg, store, _, err := loadAll(cmd.Context())
+			if err != nil {
+				return err
+			}
+			stackName := args[0]
+			var newExp time.Time
+			_, _, err = ledger.WriteHeadFenced(cmd.Context(), store, stackName, 0, func(h *ledger.Head) error {
+				if h.WIP == nil {
+					return fmt.Errorf("stack %q has no active WIP lease to renew", stackName)
+				}
+				newExp = time.Now().UTC().Add(cfg.Git.WIP.ParsedTTL())
+				h.WIP.ExpiresAt = newExp
+				return nil
+			})
+			if err != nil {
+				return err
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "✓ renewed WIP lease for %s until %s\n", stackName, newExp.Format(time.RFC3339))
 			return nil
 		},
 	})
@@ -617,7 +685,15 @@ stacks:
 	return root
 }
 
-func formatStatusColumns(head *ledger.Head, activeLease *ledger.Lease, liveFP string, now time.Time) (appliedStr, leaseStr, wipStr string) {
+func formatStatusRow(
+	stackName string,
+	head *ledger.Head,
+	activeLease *ledger.Lease,
+	liveFP string,
+	appliedMerged bool,
+	deferredBy string,
+	now time.Time,
+) (appliedStr, leaseStr, statusStr, whyNote string) {
 	appliedStr = short(head.LastAppliedSHA)
 	if head.LastAppliedSHA != "" && head.LastAppliedSHA != head.LastMainlineSHA && head.LastAppliedBy != nil {
 		appliedStr = fmt.Sprintf("%s (%s/%s)", appliedStr, head.LastAppliedBy.Host, head.LastAppliedBy.Worktree)
@@ -626,26 +702,42 @@ func formatStatusColumns(head *ledger.Head, activeLease *ledger.Lease, liveFP st
 	leaseStr = "-"
 	if activeLease != nil {
 		leaseStr = fmt.Sprintf("%s/%s (#%d)", activeLease.Holder.Host, activeLease.Holder.Worktree, activeLease.Fence)
+		return appliedStr, leaseStr, "APPLYING", fmt.Sprintf("• %s: active lease held by %s/%s (run %s)", stackName, activeLease.Holder.Host, activeLease.Holder.Worktree, activeLease.RunID)
 	}
 
-	if activeLease != nil {
-		// Suppress out-of-band drift checks while a yuba lease is actively mutating state.
-		wipStr = "APPLYING"
-		return appliedStr, leaseStr, wipStr
-	}
-
-	wipStr = "clean"
+	statusStr = "converged"
 	if liveFP != "" && head.StateFingerprint != "" && liveFP != head.StateFingerprint {
-		wipStr = "DRIFT ⚠ (state moved outside yuba)"
+		statusStr = "DRIFT ⚠ (state moved outside yuba)"
+		whyNote = fmt.Sprintf("• %s: remote state changed outside yuba; review and run `yuba ledger repair %s`", stackName, stackName)
 	}
-	if head.WIP != nil {
-		wipStr = fmt.Sprintf("WIP %s/%s (%s)", head.WIP.Holder.Host, head.WIP.Holder.Worktree, now.Sub(head.WIP.Since).Round(time.Minute))
-	} else if head.LastAppliedSHA != "" && head.LastAppliedSHA != head.LastMainlineSHA && wipStr == "clean" {
-		wipStr = "branch-wip (unmerged)"
-	} else if head.Targeted && wipStr == "clean" {
-		wipStr = "targeted (run reconcile)"
+	if head.RecoveryDebt != "" {
+		statusStr = fmt.Sprintf("FAILED (%s)", head.RecoveryDebt)
+		whyNote = fmt.Sprintf("• %s: %s — fix and re-run `yuba apply %s`", stackName, head.RecoveryDebt, stackName)
+	} else if head.WIP != nil {
+		age := now.Sub(head.WIP.Since).Round(time.Minute)
+		if head.WIP.IsExpired(now) {
+			statusStr = fmt.Sprintf("WIP EXPIRED · %s/%s · %s", head.WIP.Holder.Host, head.WIP.Holder.Worktree, age)
+			whyNote = fmt.Sprintf("• %s: WIP lease expired (%s); merge to main, run `yuba wip renew %s`, or `yuba wip drop %s`", stackName, head.WIP.SnapshotRef, stackName, stackName)
+		} else {
+			statusStr = fmt.Sprintf("WIP · %s/%s · %s", head.WIP.Holder.Host, head.WIP.Holder.Worktree, age)
+			whyNote = fmt.Sprintf("• %s: active WIP by %s/%s (ref %s); merge to main or run `yuba resume %s`", stackName, head.WIP.Holder.Host, head.WIP.Holder.Worktree, head.WIP.SnapshotRef, stackName)
+		}
+	} else if head.LastAppliedSHA != "" && head.LastAppliedSHA != head.LastMainlineSHA && statusStr == "converged" {
+		if appliedMerged {
+			statusStr = "merged · awaiting converge"
+			whyNote = fmt.Sprintf("• %s: %s is already merged to main; next apply will advance mainline pointer", stackName, short(head.LastAppliedSHA))
+		} else {
+			statusStr = "branch-wip (unmerged)"
+			whyNote = fmt.Sprintf("• %s: live commit %s is not yet on main; merge branch to converge", stackName, short(head.LastAppliedSHA))
+		}
+	} else if deferredBy != "" && statusStr == "converged" {
+		statusStr = fmt.Sprintf("deferred by %s (outputs diverged)", deferredBy)
+		whyNote = fmt.Sprintf("• %s: upstream %s has WIP with divergent outputs; resolve %s first", stackName, deferredBy, deferredBy)
+	} else if head.Targeted && statusStr == "converged" {
+		statusStr = "targeted (run reconcile)"
+		whyNote = fmt.Sprintf("• %s: last apply was targeted; run `yuba reconcile %s` for full parity", stackName, stackName)
 	}
-	return appliedStr, leaseStr, wipStr
+	return appliedStr, leaseStr, statusStr, whyNote
 }
 
 func short(s string) string {
