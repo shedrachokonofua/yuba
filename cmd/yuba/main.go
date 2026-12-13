@@ -165,7 +165,8 @@ stacks:
 
 	// yuba plan [stack...]
 	{
-		var fast, local, remote, changed, skipLocal, ignoreTTL bool
+		var fast, local, remote, changed, skipLocal, skipWIP, ignoreTTL bool
+		var targets []string
 		c := &cobra.Command{
 			Use:   "plan [stack...]",
 			Short: "Preview redacted diff, provenance, and revert/WIP warnings",
@@ -176,26 +177,28 @@ stacks:
 				}
 				orch := &orchestrator.Orchestrator{Cfg: cfg, Store: store, Repo: repo}
 				return orch.RunStacks(cmd.Context(), args, orchestrator.Options{
-					Mode: engine.ModePlan, Fast: fast, ForceLocal: local, ForceRemote: remote,
-					Changed: changed, SkipLocal: skipLocal,
+					Mode: engine.ModePlan, Fast: fast, Targets: targets, ForceLocal: local, ForceRemote: remote,
+					Changed: changed, SkipLocal: skipLocal, SkipWIP: skipWIP,
 					IgnoreTTL: ignoreTTL, Out: cmd.OutOrStdout(), In: cmd.InOrStdin(),
 				})
 			},
 		}
 		c.Flags().BoolVar(&fast, "fast", false, "2-phase targeted plan (-refresh=false -> -target-file)")
+		c.Flags().StringSliceVar(&targets, "target", nil, "limit plan to specific resource address(es)")
 		c.Flags().BoolVar(&local, "local", false, "run locally (ignore configured remote runner)")
 		c.Flags().BoolVar(&remote, "remote", false, "require remote runner execution")
 		c.Flags().BoolVar(&changed, "changed", false, "only run stacks with changes since their ledger applied SHA")
 		c.Flags().BoolVar(&skipLocal, "skip-local", false, "skip stacks pinned to run: local")
+		c.Flags().BoolVar(&skipWIP, "skip-wip", false, "skip stacks held by another worktree's WIP or unmerged branch apply")
 		c.Flags().BoolVar(&ignoreTTL, "ignore-ttl", false, "bypass credential TTL check")
 		root.AddCommand(c)
 	}
 
 	// yuba apply [stack...]
 	{
-		var fast, local, remote, changed, skipLocal, take, ignoreTTL, yes bool
+		var fast, local, remote, changed, skipLocal, skipWIP, take, ignoreTTL, yes bool
 		var waitLease time.Duration
-		var allowAddrs, ackRevert []string
+		var targets, allowAddrs, ackRevert []string
 		c := &cobra.Command{
 			Use:   "apply [stack...]",
 			Short: "Apply safely in patch mode (blocks delete/replace unless --allow)",
@@ -206,18 +209,20 @@ stacks:
 				}
 				orch := &orchestrator.Orchestrator{Cfg: cfg, Store: store, Repo: repo}
 				return orch.RunStacks(cmd.Context(), args, orchestrator.Options{
-					Mode: engine.ModePatch, Fast: fast, ForceLocal: local, ForceRemote: remote,
-					Changed: changed, SkipLocal: skipLocal, WaitLease: waitLease,
+					Mode: engine.ModePatch, Fast: fast, Targets: targets, ForceLocal: local, ForceRemote: remote,
+					Changed: changed, SkipLocal: skipLocal, SkipWIP: skipWIP, WaitLease: waitLease,
 					AllowAddrs: allowAddrs, AckRevert: ackRevert, TakeWIP: take, IgnoreTTL: ignoreTTL,
 					AutoApprove: yes, Out: cmd.OutOrStdout(), In: cmd.InOrStdin(),
 				})
 			},
 		}
 		c.Flags().BoolVar(&fast, "fast", false, "2-phase targeted plan (-refresh=false -> -target-file)")
+		c.Flags().StringSliceVar(&targets, "target", nil, "limit apply to specific resource address(es) (marks stack targeted)")
 		c.Flags().BoolVar(&local, "local", false, "run locally (break-glass)")
 		c.Flags().BoolVar(&remote, "remote", false, "require remote runner execution")
 		c.Flags().BoolVar(&changed, "changed", false, "only run stacks with changes since their ledger applied SHA")
 		c.Flags().BoolVar(&skipLocal, "skip-local", false, "skip stacks pinned to run: local")
+		c.Flags().BoolVar(&skipWIP, "skip-wip", false, "skip stacks held by another worktree's WIP or unmerged branch apply")
 		c.Flags().DurationVar(&waitLease, "wait-lease", 0, "wait up to this duration for an active stack lease to clear (e.g. 10m)")
 		c.Flags().StringSliceVar(&allowAddrs, "allow", nil, "explicitly allow delete/replace on resource address")
 		c.Flags().StringSliceVar(&ackRevert, "ack-revert", nil, "explicitly acknowledge reverting mainline changes")
@@ -229,7 +234,7 @@ stacks:
 
 	// yuba reconcile [stack...]
 	{
-		var local, remote, changed, skipLocal, ignoreTTL, yes bool
+		var local, remote, changed, skipLocal, skipWIP, ignoreTTL, yes bool
 		var waitLease time.Duration
 		c := &cobra.Command{
 			Use:   "reconcile [stack...]",
@@ -242,7 +247,7 @@ stacks:
 				orch := &orchestrator.Orchestrator{Cfg: cfg, Store: store, Repo: repo}
 				return orch.RunStacks(cmd.Context(), args, orchestrator.Options{
 					Mode: engine.ModeReconcile, ForceLocal: local, ForceRemote: remote,
-					Changed: changed, SkipLocal: skipLocal, WaitLease: waitLease,
+					Changed: changed, SkipLocal: skipLocal, SkipWIP: skipWIP, WaitLease: waitLease,
 					IgnoreTTL: ignoreTTL, AutoApprove: yes, Out: cmd.OutOrStdout(), In: cmd.InOrStdin(),
 				})
 			},
@@ -251,6 +256,7 @@ stacks:
 		c.Flags().BoolVar(&remote, "remote", false, "require remote runner")
 		c.Flags().BoolVar(&changed, "changed", false, "only run stacks with changes since their ledger applied SHA")
 		c.Flags().BoolVar(&skipLocal, "skip-local", false, "skip stacks pinned to run: local")
+		c.Flags().BoolVar(&skipWIP, "skip-wip", false, "skip stacks held by another worktree's WIP or unmerged branch apply")
 		c.Flags().DurationVar(&waitLease, "wait-lease", 0, "wait up to this duration for an active stack lease to clear (e.g. 10m)")
 		c.Flags().BoolVar(&ignoreTTL, "ignore-ttl", false, "bypass credential TTL check")
 		c.Flags().BoolVar(&yes, "yes", false, "auto-approve")
@@ -268,6 +274,7 @@ stacks:
 			}
 			tw := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 2, 2, ' ', 0)
 			fmt.Fprintln(tw, "STACK\tENGINE\tMAINLINE\tAPPLIED\tLEASE\tWIP / DEBT")
+			now := time.Now().UTC()
 			for _, name := range cfg.StackNames() {
 				st := cfg.Stacks[name]
 				head, _, err := store.GetHead(cmd.Context(), name)
@@ -276,27 +283,23 @@ stacks:
 				} else if err != nil {
 					return err
 				}
-				leaseStr := "-"
-				if l, _, lerr := store.GetLease(cmd.Context(), name); lerr == nil && time.Now().UTC().Before(l.ExpiresAt) {
-					leaseStr = fmt.Sprintf("%s/%s (#%d)", l.Holder.Host, l.Holder.Worktree, l.Fence)
+				var activeLease *ledger.Lease
+				if l, _, lerr := store.GetLease(cmd.Context(), name); lerr == nil && now.Before(l.ExpiresAt) {
+					activeLease = l
 				}
-				wipStr := "clean"
-				if st.StateKey != "" && head.StateFingerprint != "" {
+				var liveFP string
+				if activeLease == nil && st.StateKey != "" && head.StateFingerprint != "" {
 					sb := st.StateBucket
 					if sb == "" {
 						sb = cfg.Ledger.Bucket
 					}
-					if liveFP, ferr := store.HeadObjectFingerprint(cmd.Context(), sb, st.StateKey); ferr == nil && liveFP != "" && liveFP != head.StateFingerprint {
-						wipStr = "DRIFT ⚠ (state moved outside yuba)"
+					if fp, ferr := store.HeadObjectFingerprint(cmd.Context(), sb, st.StateKey); ferr == nil {
+						liveFP = fp
 					}
 				}
-				if head.WIP != nil {
-					wipStr = fmt.Sprintf("WIP %s/%s (%s)", head.WIP.Holder.Host, head.WIP.Holder.Worktree, time.Since(head.WIP.Since).Round(time.Minute))
-				} else if head.Targeted && wipStr == "clean" {
-					wipStr = "targeted (run reconcile)"
-				}
+				appliedStr, leaseStr, wipStr := formatStatusColumns(head, activeLease, liveFP, now)
 				fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n",
-					name, st.Engine, short(head.LastMainlineSHA), short(head.LastAppliedSHA), leaseStr, wipStr)
+					name, st.Engine, short(head.LastMainlineSHA), appliedStr, leaseStr, wipStr)
 			}
 			return tw.Flush()
 		},
@@ -612,6 +615,37 @@ stacks:
 	})
 
 	return root
+}
+
+func formatStatusColumns(head *ledger.Head, activeLease *ledger.Lease, liveFP string, now time.Time) (appliedStr, leaseStr, wipStr string) {
+	appliedStr = short(head.LastAppliedSHA)
+	if head.LastAppliedSHA != "" && head.LastAppliedSHA != head.LastMainlineSHA && head.LastAppliedBy != nil {
+		appliedStr = fmt.Sprintf("%s (%s/%s)", appliedStr, head.LastAppliedBy.Host, head.LastAppliedBy.Worktree)
+	}
+
+	leaseStr = "-"
+	if activeLease != nil {
+		leaseStr = fmt.Sprintf("%s/%s (#%d)", activeLease.Holder.Host, activeLease.Holder.Worktree, activeLease.Fence)
+	}
+
+	if activeLease != nil {
+		// Suppress out-of-band drift checks while a yuba lease is actively mutating state.
+		wipStr = "APPLYING"
+		return appliedStr, leaseStr, wipStr
+	}
+
+	wipStr = "clean"
+	if liveFP != "" && head.StateFingerprint != "" && liveFP != head.StateFingerprint {
+		wipStr = "DRIFT ⚠ (state moved outside yuba)"
+	}
+	if head.WIP != nil {
+		wipStr = fmt.Sprintf("WIP %s/%s (%s)", head.WIP.Holder.Host, head.WIP.Holder.Worktree, now.Sub(head.WIP.Since).Round(time.Minute))
+	} else if head.LastAppliedSHA != "" && head.LastAppliedSHA != head.LastMainlineSHA && wipStr == "clean" {
+		wipStr = "branch-wip (unmerged)"
+	} else if head.Targeted && wipStr == "clean" {
+		wipStr = "targeted (run reconcile)"
+	}
+	return appliedStr, leaseStr, wipStr
 }
 
 func short(s string) string {

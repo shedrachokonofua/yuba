@@ -120,6 +120,7 @@ func (e *RealExecutor) RunPlan(ctx context.Context, req *SubmitMsg, out io.Write
 		WorkDir:   wd,
 		Env:       credEnv,
 		Fast:      req.Fast,
+		Targets:   req.Targets,
 		Mode:      req.Mode,
 		MirrorDir: mirrorDir,
 		Tracker:   e.Tracker,
@@ -246,8 +247,31 @@ func (e *RealExecutor) RunApply(ctx context.Context, req *SubmitMsg, art *engine
 			if newStateFP != "" {
 				h.StateFingerprint = newStateFP
 			}
+			if art.Targeted {
+				h.Targeted = true
+			} else if req.Mode == engine.ModeReconcile && applyErr == nil {
+				h.Targeted = false
+			}
 			if !req.WIP && applyErr == nil {
 				h.LastMainlineSHA = req.BaseSHA
+				if h.WIP != nil && ((h.WIP.Holder.Host == req.Actor.Host && h.WIP.Holder.Worktree == req.Actor.Worktree) || req.Mode == engine.ModeReconcile) {
+					h.WIP = nil
+				}
+			} else if req.WIP {
+				wipRef := req.WIPRef
+				if wipRef == "" {
+					wipRef = e.cfg.Git.WIP.RefPrefix + req.Stack
+				}
+				h.WIP = &ledger.WIPLease{
+					Holder:      req.Actor,
+					SnapshotRef: wipRef,
+					SnapshotSHA: req.WIPSnapshotSHA,
+					TreeID:      req.TreeID,
+					BaseSHA:     req.BaseSHA,
+					Touched:     rec.AppliedAddrs,
+					Since:       finishedAt,
+					ExpiresAt:   finishedAt.Add(e.cfg.Git.WIP.ParsedTTL()),
+				}
 			}
 			for _, addr := range rec.AppliedAddrs {
 				h.Resources[addr] = ledger.ResourceProvenance{

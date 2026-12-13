@@ -48,6 +48,7 @@ type PlanOptions struct {
 	WorkDir   string
 	Env       map[string]string
 	Fast      bool
+	Targets   []string
 	Mode      Mode
 	MirrorDir string // optional read-only provider filesystem_mirror
 	Tracker   *ProcessTracker

@@ -234,12 +234,31 @@ func (t *TofuAdapter) Plan(ctx context.Context, st config.StackConfig, opts Plan
 	}
 
 	var (
-		targeted    bool
-		targetAddrs []string
+		targeted         bool
+		explicitTargeted bool
+		targetAddrs      []string
 	)
 
-	// Optional 2-phase fast plan: -refresh=false -> extract targets -> refreshed targeted plan.
-	if opts.Fast && opts.Mode != ModeReconcile {
+	// Explicit --target plan: restrict strictly to the caller's addresses.
+	if len(opts.Targets) > 0 && opts.Mode != ModeReconcile {
+		targetAddrs = append([]string(nil), opts.Targets...)
+		targetFile := filepath.Join(planDir, "targets.txt")
+		if werr := os.WriteFile(targetFile, []byte(strings.Join(targetAddrs, "\n")+"\n"), 0o600); werr != nil {
+			return nil, nil, fmt.Errorf("write target file: %w", werr)
+		}
+		targeted = true
+		explicitTargeted = true
+		args := []string{"plan", "-input=false", "-target-file=" + targetFile, "-out=" + planFile}
+		cmd := exec.CommandContext(ctx, "tofu", args...)
+		cmd.Dir = stackDir
+		cmd.Env = env
+		cmd.Stdout = opts.Out
+		cmd.Stderr = opts.Out
+		if err := cmd.Run(); err != nil {
+			return nil, nil, fmt.Errorf("tofu targeted plan: %w", err)
+		}
+	} else if opts.Fast && opts.Mode != ModeReconcile {
+		// Optional 2-phase fast plan: -refresh=false -> extract targets -> refreshed targeted plan.
 		p1File := filepath.Join(planDir, "phase1.bin")
 		cmd1 := exec.CommandContext(ctx, "tofu", "plan", "-refresh=false", "-input=false", "-out="+p1File)
 		cmd1.Dir = stackDir
@@ -276,7 +295,7 @@ func (t *TofuAdapter) Plan(ctx context.Context, st config.StackConfig, opts Plan
 
 	// Parse redacted summary from `tofu show -json plan.bin`.
 	rawJSON, showStderr, err := runTofuShowJSON(ctx, stackDir, env, planFile)
-	if err != nil && targeted && isUntargetedSchemaMismatch(showStderr) {
+	if err != nil && targeted && !explicitTargeted && isUntargetedSchemaMismatch(showStderr) {
 		if opts.Out != nil {
 			fmt.Fprintf(opts.Out, "⚠ --fast targeted plan hit provider schema version mismatch in untargeted state (%s); falling back to full plan\n", showStderr)
 		}

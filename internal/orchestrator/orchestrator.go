@@ -22,13 +22,19 @@ import (
 	"github.com/shedrachokonofua/yuba/internal/runner"
 )
 
+// ErrWIPBlocked indicates a stack cannot be applied because another worktree holds
+// an active WIP lease or has an unmerged branch apply live in state.
+var ErrWIPBlocked = errors.New("blocked by active WIP")
+
 type Options struct {
 	Mode        engine.Mode
 	Fast        bool
+	Targets     []string
 	ForceLocal  bool
 	ForceRemote bool
 	Changed     bool
 	SkipLocal   bool
+	SkipWIP     bool
 	WaitLease   time.Duration
 	AllowAddrs  []string
 	AckRevert   []string
@@ -116,10 +122,19 @@ func (o *Orchestrator) RunStacks(ctx context.Context, stackArgs []string, opts O
 		fmt.Fprintln(opts.Out, "yuba: all stacks up to date — nothing to do")
 		return nil
 	}
+	var skippedWIP []string
 	for _, stName := range targets {
 		if err := o.runOneStack(ctx, stName, opts); err != nil {
+			if opts.SkipWIP && errors.Is(err, ErrWIPBlocked) {
+				fmt.Fprintf(opts.Out, "⚠ stack %s: skipped (--skip-wip): %v\n", stName, err)
+				skippedWIP = append(skippedWIP, stName)
+				continue
+			}
 			return fmt.Errorf("stack %s: %w", stName, err)
 		}
+	}
+	if len(skippedWIP) > 0 {
+		fmt.Fprintf(opts.Out, "⚠ yuba: skipped %d WIP-held stack(s): %s\n", len(skippedWIP), strings.Join(skippedWIP, ", "))
 	}
 	return nil
 }
@@ -347,10 +362,20 @@ func (o *Orchestrator) runOneStack(ctx context.Context, stackName string, opts O
 		}
 	}
 
-	// Auto-clear WIP if mainline tree now matches the WIP snapshot tree!
+	// Auto-clear WIP if mainline tree now matches the WIP snapshot tree, or if a clean
+	// feature-branch apply (TreeID == tree(BaseSHA)) has now been merged into mainline.
+	wipAutoCleared := false
 	if head.WIP != nil && mainlineSHA != "" {
 		if mTree, terr := o.Repo.TreeID(ctx, mainlineSHA); terr == nil && mTree == head.WIP.TreeID {
 			head.WIP = nil
+			wipAutoCleared = true
+		} else if head.WIP.BaseSHA != "" {
+			if ok, aerr := o.Repo.IsAncestor(ctx, head.WIP.BaseSHA, mainlineSHA); aerr == nil && ok {
+				if bTree, berr := o.Repo.TreeID(ctx, head.WIP.BaseSHA); berr == nil && bTree == head.WIP.TreeID {
+					head.WIP = nil
+					wipAutoCleared = true
+				}
+			}
 		}
 	}
 
@@ -367,17 +392,41 @@ func (o *Orchestrator) runOneStack(ctx context.Context, stackName string, opts O
 		// 2. WIP lease collision check.
 		if head.WIP != nil && !sameWorktree(head.WIP.Holder, actor) && !opts.TakeWIP {
 			if actor.Kind == "ci" {
-				return fmt.Errorf("blocked by active WIP lease held by %s/%s (age %s); exiting without overwriting local work",
-					head.WIP.Holder.Host, head.WIP.Holder.Worktree, time.Since(head.WIP.Since).Round(time.Second))
+				return fmt.Errorf("%w: active WIP lease held by %s/%s (age %s); exiting without overwriting local work",
+					ErrWIPBlocked, head.WIP.Holder.Host, head.WIP.Holder.Worktree, time.Since(head.WIP.Since).Round(time.Second))
 			}
-			return fmt.Errorf("blocked by active WIP lease held by %s/%s (since %s, ref %s).\n  Run `yuba resume %s`, `yuba wip drop %s`, or `--take`",
-				head.WIP.Holder.Host, head.WIP.Holder.Worktree, head.WIP.Since.Format(time.RFC3339), head.WIP.SnapshotRef, stackName, stackName)
+			return fmt.Errorf("%w: active WIP lease held by %s/%s (since %s, ref %s).\n  Run `yuba resume %s`, `yuba wip drop %s`, or `--take`",
+				ErrWIPBlocked, head.WIP.Holder.Host, head.WIP.Holder.Worktree, head.WIP.Since.Format(time.RFC3339), head.WIP.SnapshotRef, stackName, stackName)
+		}
+		// 3. Unmerged feature-branch apply check (guards LastAppliedSHA != LastMainlineSHA even without a WIP lease).
+		if head.LastAppliedSHA != "" && head.LastAppliedSHA != head.LastMainlineSHA && !opts.TakeWIP && len(ackSet) == 0 {
+			sameOwner := head.LastAppliedBy != nil && sameWorktree(*head.LastAppliedBy, actor)
+			if !sameOwner {
+				ok, aerr := o.Repo.IsAncestor(ctx, head.LastAppliedSHA, headSHA)
+				if aerr != nil || !ok {
+					owner := "another worktree"
+					if head.LastAppliedBy != nil {
+						owner = fmt.Sprintf("%s/%s", head.LastAppliedBy.Host, head.LastAppliedBy.Worktree)
+					}
+					return fmt.Errorf("%w: live state is at unmerged commit %s (applied by %s), which is not in HEAD (%s); merge it to %s or pass --take / --ack-revert",
+						ErrWIPBlocked, shortSHA(head.LastAppliedSHA), owner, shortSHA(headSHA), o.Cfg.Git.Mainline)
+				}
+			}
 		}
 	}
 
-	// Auto-WIP detection: dirty or unpushed tree.
-	pushed := o.Repo.RemoteHasCommit(ctx, o.Cfg.Git.Remote, headSHA)
-	isWIP := dirty || !pushed
+	// Auto-WIP detection: dirty tree OR commit not yet merged into remote mainline.
+	onMainline := false
+	if mainlineSHA != "" {
+		if ok, aerr := o.Repo.IsAncestor(ctx, headSHA, mainlineSHA); aerr == nil {
+			onMainline = ok
+		}
+	} else if actor.Kind == "ci" && !dirty {
+		onMainline = true
+	} else {
+		onMainline = o.Repo.RemoteHasCommit(ctx, o.Cfg.Git.Remote, headSHA)
+	}
+	isWIP := dirty || !onMainline
 	if opts.Mode == engine.ModeReconcile && (isWIP || (mainlineSHA != "" && headSHA != mainlineSHA)) {
 		return fmt.Errorf("reconcile requires clean HEAD == %s/%s (got %s dirty=%v)", o.Cfg.Git.Remote, o.Cfg.Git.Mainline, shortSHA(headSHA), dirty)
 	}
@@ -385,7 +434,7 @@ func (o *Orchestrator) runOneStack(ctx context.Context, stackName string, opts O
 	var snap *gitx.SnapshotResult
 	wipRef := o.Cfg.Git.WIP.RefPrefix + stackName
 	if isWIP && opts.Mode == engine.ModePatch {
-		fmt.Fprintf(opts.Out, "⚠ wip: dirty/unpushed tree — snapshotting to %s\n", wipRef)
+		fmt.Fprintf(opts.Out, "⚠ wip: dirty/unmerged tree — snapshotting to %s\n", wipRef)
 		snap, err = o.Repo.CreateWorktreeSnapshot(ctx, fmt.Sprintf("yuba wip %s (%s/%s)", stackName, actor.Host, actor.Worktree), o.Cfg.Git.WIP.Scan)
 		if err != nil {
 			return err
@@ -400,11 +449,11 @@ func (o *Orchestrator) runOneStack(ctx context.Context, stackName string, opts O
 
 	// Remote execution path (v2 SSH + systemd template unit).
 	if runnerCfg != nil {
-		return o.runRemote(ctx, stackName, st, *runnerCfg, runID, actor, headSHA, snap, isWIP, opts)
+		return o.runRemote(ctx, stackName, st, *runnerCfg, runID, actor, headSHA, snap, isWIP, wipRef, opts)
 	}
 
 	// Local execution path.
-	return o.runLocal(ctx, stackName, st, runID, actor, headSHA, mainlineSHA, snap, isWIP, inputPins, opts)
+	return o.runLocal(ctx, stackName, st, runID, actor, headSHA, mainlineSHA, snap, isWIP, wipAutoCleared, inputPins, opts)
 }
 
 func (o *Orchestrator) runLocal(
@@ -416,6 +465,7 @@ func (o *Orchestrator) runLocal(
 	headSHA, mainlineSHA string,
 	snap *gitx.SnapshotResult,
 	isWIP bool,
+	wipAutoCleared bool,
 	inputPins []ledger.InputPin,
 	opts Options,
 ) error {
@@ -490,6 +540,7 @@ func (o *Orchestrator) runLocal(
 			WorkDir: dir,
 			Env:     planEnv,
 			Fast:    opts.Fast,
+			Targets: opts.Targets,
 			Mode:    opts.Mode,
 			Out:     opts.Out,
 		})
@@ -646,7 +697,7 @@ func (o *Orchestrator) runLocal(
 		}
 		if !isWIP && applyErr == nil {
 			h.LastMainlineSHA = headSHA
-			if h.WIP != nil && sameWorktree(h.WIP.Holder, actor) {
+			if h.WIP != nil && (wipAutoCleared || sameWorktree(h.WIP.Holder, actor) || opts.Mode == engine.ModeReconcile) {
 				h.WIP = nil
 			}
 		} else if isWIP && snap != nil {
@@ -705,11 +756,15 @@ func (o *Orchestrator) runRemote(
 	headSHA string,
 	snap *gitx.SnapshotResult,
 	isWIP bool,
+	wipRef string,
 	opts Options,
 ) error {
 	archiveSHA := headSHA
+	var treeID, snapSHA string
 	if snap != nil {
 		archiveSHA = snap.CommitSHA
+		treeID = snap.TreeID
+		snapSHA = snap.CommitSHA
 	}
 	bundleTar, err := o.Repo.ArchiveCommit(ctx, archiveSHA)
 	if err != nil {
@@ -725,20 +780,24 @@ func (o *Orchestrator) runRemote(
 
 	client := &runner.SSHClient{Target: rc}
 	_, err = client.Submit(ctx, runner.SubmitMsg{
-		RunID:         runID,
-		RepoID:        o.Cfg.RepoID,
-		Stack:         stackName,
-		Mode:          opts.Mode,
-		Fast:          opts.Fast,
-		BaseSHA:       headSHA,
-		WIP:           isWIP,
-		Actor:         actor,
-		PlanCreds:     planCreds,
-		BundleTar:     bundleTar,
-		ApprovalTTL:   o.Cfg.Defaults.ParsedApprovalTTL(),
-		AllowAddrs:    opts.AllowAddrs,
-		Ledger:        &o.Cfg.Ledger,
-		BackendConfig: st.BackendConfig,
+		RunID:          runID,
+		RepoID:         o.Cfg.RepoID,
+		Stack:          stackName,
+		Mode:           opts.Mode,
+		Fast:           opts.Fast,
+		Targets:        opts.Targets,
+		BaseSHA:        headSHA,
+		TreeID:         treeID,
+		WIP:            isWIP,
+		WIPRef:         wipRef,
+		WIPSnapshotSHA: snapSHA,
+		Actor:          actor,
+		PlanCreds:      planCreds,
+		BundleTar:      bundleTar,
+		ApprovalTTL:    o.Cfg.Defaults.ParsedApprovalTTL(),
+		AllowAddrs:     opts.AllowAddrs,
+		Ledger:         &o.Cfg.Ledger,
+		BackendConfig:  st.BackendConfig,
 	})
 	if err != nil {
 		return err
