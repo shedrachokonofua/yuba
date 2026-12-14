@@ -384,11 +384,13 @@ stacks:
 		Use:   "drop <stack>",
 		Short: "Clear a stale WIP lease and remove its hidden remote ref",
 		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
+		RunE: func(cmd *cobra.Command, args []string) (result error) {
 			cfg, store, repo, err := loadAll(cmd.Context())
 			if err != nil {
 				return err
 			}
+			audit := orchestrator.AuditAction(cmd.Context(), "wip.drop", cfg.RepoID, orchestrator.CurrentActor(repo), args[0])
+			defer func() { audit(result) }()
 			stackName := args[0]
 			var ref string
 			_, _, err = ledger.WriteHeadFenced(cmd.Context(), store, stackName, 0, func(h *ledger.Head) error {
@@ -412,11 +414,13 @@ stacks:
 		Use:   "renew <stack>",
 		Short: "Extend an active or expired WIP lease by the configured WIP TTL",
 		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			cfg, store, _, err := loadAll(cmd.Context())
+		RunE: func(cmd *cobra.Command, args []string) (result error) {
+			cfg, store, repo, err := loadAll(cmd.Context())
 			if err != nil {
 				return err
 			}
+			audit := orchestrator.AuditAction(cmd.Context(), "wip.renew", cfg.RepoID, orchestrator.CurrentActor(repo), args[0])
+			defer func() { audit(result) }()
 			stackName := args[0]
 			var newExp time.Time
 			_, _, err = ledger.WriteHeadFenced(cmd.Context(), store, stackName, 0, func(h *ledger.Head) error {
@@ -522,11 +526,13 @@ stacks:
 			Use:   "cancel <run-id>",
 			Short: "Gracefully cancel a live remote run (SIGINT x1, --force SIGINT x2, --kill stop unit)",
 			Args:  cobra.ExactArgs(1),
-			RunE: func(cmd *cobra.Command, args []string) error {
-				cfg, _, _, err := loadAll(cmd.Context())
+			RunE: func(cmd *cobra.Command, args []string) (result error) {
+				cfg, _, repo, err := loadAll(cmd.Context())
 				if err != nil {
 					return err
 				}
+				audit := orchestrator.AuditAction(cmd.Context(), "runs.cancel", cfg.RepoID, orchestrator.CurrentActor(repo), args[0])
+				defer func() { audit(result) }()
 				rc, ok := cfg.Runners[cfg.Defaults.Runner]
 				if !ok {
 					return fmt.Errorf("no default remote runner configured")
@@ -555,11 +561,13 @@ stacks:
 			Use:   "approve <run-id>",
 			Short: "Approve a remote AWAITING run from any laptop (mints apply creds now)",
 			Args:  cobra.ExactArgs(1),
-			RunE: func(cmd *cobra.Command, args []string) error {
+			RunE: func(cmd *cobra.Command, args []string) (result error) {
 				cfg, _, repo, err := loadAll(cmd.Context())
 				if err != nil {
 					return err
 				}
+				audit := orchestrator.AuditAction(cmd.Context(), "runs.approve", cfg.RepoID, orchestrator.CurrentActor(repo), args[0])
+				defer func() { audit(result) }()
 				rc, ok := cfg.Runners[cfg.Defaults.Runner]
 				if !ok {
 					return fmt.Errorf("no default remote runner configured")
@@ -598,11 +606,13 @@ stacks:
 		Use:   "repair <stack>",
 		Short: "Resync ledger pointers after a break-glass raw tofu apply",
 		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
+		RunE: func(cmd *cobra.Command, args []string) (result error) {
 			cfg, store, repo, err := loadAll(cmd.Context())
 			if err != nil {
 				return err
 			}
+			audit := orchestrator.AuditAction(cmd.Context(), "ledger.repair", cfg.RepoID, orchestrator.CurrentActor(repo), args[0])
+			defer func() { audit(result) }()
 			sha, err := repo.HeadSHA(cmd.Context())
 			if err != nil {
 				return err

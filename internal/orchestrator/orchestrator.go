@@ -97,7 +97,11 @@ func CurrentActor(repo *gitx.Repo) ledger.Actor {
 
 // RunStacks executes plan / apply / reconcile across one or more stacks in DAG order.
 // Multi-stack runs interleave (plan A -> apply A -> plan B) and stop on first error.
-func (o *Orchestrator) RunStacks(ctx context.Context, stackArgs []string, opts Options) error {
+func (o *Orchestrator) RunStacks(ctx context.Context, stackArgs []string, opts Options) (result error) {
+	actor := CurrentActor(o.Repo)
+	sha, _ := o.Repo.HeadSHA(ctx)
+	ctx, inv := start(ctx, "invocation", fields{"repo": o.Cfg.RepoID, "mode": string(opts.Mode), "actor_kind": actor.Kind, "actor": actor.User, "host": actor.Host, "sha": sha, "changed": opts.Changed, "fast": opts.Fast, "target_count": len(opts.Targets), "allow_count": len(opts.AllowAddrs), "ack_count": len(opts.AckRevert), "take": opts.TakeWIP, "ignore_ttl": opts.IgnoreTTL, "auto_approve": opts.AutoApprove})
+	defer func() { inv.finish(result) }()
 	if opts.Out == nil {
 		opts.Out = os.Stdout
 	}
@@ -119,6 +123,7 @@ func (o *Orchestrator) RunStacks(ctx context.Context, stackArgs []string, opts O
 		filtered := targets[:0]
 		for _, name := range targets {
 			if o.Cfg.Stacks[name].Run == "local" {
+				decision(ctx, name, "skipped", "local only")
 				fmt.Fprintf(opts.Out, "stack %s: skipped (run: local, --skip-local)\n", name)
 				continue
 			}
@@ -126,7 +131,9 @@ func (o *Orchestrator) RunStacks(ctx context.Context, stackArgs []string, opts O
 		}
 		targets = filtered
 	}
+	inv.set("selected_count", len(targets))
 	if len(targets) == 0 {
+		inv.set("outcome", "skipped")
 		fmt.Fprintln(opts.Out, "yuba: all stacks up to date — nothing to do")
 		return nil
 	}
@@ -144,6 +151,7 @@ func (o *Orchestrator) RunStacks(ctx context.Context, stackArgs []string, opts O
 			}
 		}
 		if failedDep != "" {
+			decision(ctx, stName, "skipped", "failed dependency")
 			depErr := fmt.Errorf("skipped because upstream stack %s failed", failedDep)
 			fmt.Fprintf(opts.Out, "✗ stack %s: %v\n", stName, depErr)
 			failedStacks[stName] = depErr
@@ -214,6 +222,7 @@ func (o *Orchestrator) SelectChangedStacks(ctx context.Context, stackArgs []stri
 			return nil, err
 		}
 		if skipLocal && st.Run == "local" {
+			decision(ctx, name, "skipped_local", reason)
 			if needs {
 				fmt.Fprintf(out, "⚠ stack %s: skipped (run: local, --skip-local) — has unapplied watched changes (%s); downstream stacks will plan against currently deployed state\n", name, reason)
 			} else {
@@ -223,8 +232,10 @@ func (o *Orchestrator) SelectChangedStacks(ctx context.Context, stackArgs []stri
 		}
 		if needs {
 			fmt.Fprintf(out, "stack %s: selected (%s)\n", name, reason)
+			decision(ctx, name, "selected", reason)
 			selected = append(selected, name)
 		} else {
+			decision(ctx, name, "skipped", reason)
 			fmt.Fprintf(out, "stack %s: skipped (%s)\n", name, reason)
 		}
 	}
@@ -329,12 +340,16 @@ func (o *Orchestrator) waitForLeaseClear(ctx context.Context, stackName string, 
 	}
 }
 
-func (o *Orchestrator) runOneStack(ctx context.Context, stackName string, opts Options) error {
+func (o *Orchestrator) runOneStack(ctx context.Context, stackName string, opts Options) (result error) {
+	ctx, span := start(ctx, "stack", fields{"stack": stackName})
+	defer func() { span.finish(result) }()
 	st := o.Cfg.Stacks[stackName]
 	actor := CurrentActor(o.Repo)
 
 	// Advisory agent policy: agents plan, humans approve.
+	span.set("engine", st.Engine)
 	if actor.Kind == "agent" && opts.Mode != engine.ModePlan {
+		span.set("reason", "agent_policy")
 		return errors.New("YUBA_ACTOR_KIND=agent is restricted to plan-only (agents plan, humans approve)")
 	}
 
@@ -343,6 +358,7 @@ func (o *Orchestrator) runOneStack(ctx context.Context, stackName string, opts O
 		return err
 	}
 
+	span.set("runner", runnerName)
 	headSHA, err := o.Repo.HeadSHA(ctx)
 	if err != nil {
 		return err
@@ -378,7 +394,10 @@ func (o *Orchestrator) runOneStack(ctx context.Context, stackName string, opts O
 	// If another actor holds the lease and --wait-lease is configured, wait for it
 	// to clear, then re-evaluate --changed so we skip duplicate runs if they already applied HEAD.
 	if opts.Mode != engine.ModePlan && opts.WaitLease > 0 {
+		endWait := phase(ctx, "lease_wait")
 		waited, werr := o.waitForLeaseClear(ctx, stackName, opts.WaitLease, opts.Out)
+		endWait(werr)
+		span.set("waited", waited)
 		if werr != nil {
 			return werr
 		}
@@ -392,6 +411,7 @@ func (o *Orchestrator) runOneStack(ctx context.Context, stackName string, opts O
 				return nerr
 			}
 			if !needs {
+				span.set("outcome", "skipped")
 				if waited {
 					fmt.Fprintf(opts.Out, "stack %s: skipped after waiting for lease (%s)\n", stackName, reason)
 				} else {
@@ -416,12 +436,21 @@ func (o *Orchestrator) runOneStack(ctx context.Context, stackName string, opts O
 	}
 	if st.StateKey != "" && head.StateFingerprint != "" {
 		if liveFP, ferr := o.Store.HeadObjectFingerprint(ctx, stateBucket, st.StateKey); ferr == nil && liveFP != "" && liveFP != head.StateFingerprint {
+			span.set("drift", true)
 			fmt.Fprintf(opts.Out, "⚠ out-of-band drift: state moved outside yuba (%s -> %s); run `yuba ledger repair %s` after reviewing\n",
 				head.StateFingerprint, liveFP, stackName)
 		}
 	}
 
+	if head.WIP != nil {
+		span.set("wip_age_s", int(time.Since(head.WIP.Since).Seconds()))
+		span.set("wip_host", head.WIP.Holder.Host)
+		span.set("wip_sha", head.WIP.SnapshotSHA)
+	}
+	span.set("previous_targeted", head.Targeted)
+	endGuard := phase(ctx, "guards")
 	wipAutoCleared, err := o.validateStackGuards(ctx, stackName, st, head, headSHA, mainlineSHA, actor, opts)
+	endGuard(err)
 	if err != nil {
 		return err
 	}
@@ -443,6 +472,10 @@ func (o *Orchestrator) runOneStack(ctx context.Context, stackName string, opts O
 	}
 
 	runID := NewRunID()
+	span.set("run_id", runID)
+	span.set("wip", isWIP)
+	span.set("dirty", dirty)
+	span.set("sha", headSHA)
 	wipRef := o.Cfg.Git.WIP.RefPrefix + stackName + "/" + runID
 	fmt.Fprintf(opts.Out, "stack: %s  engine: %s  mode: %s  runner: %s  run: %s\n", stackName, st.Engine, opts.Mode, runnerName, runID)
 
@@ -513,12 +546,14 @@ func (o *Orchestrator) validateStackGuards(
 	if head.LastMainlineSHA != "" && len(ackSet) == 0 {
 		ok, aerr := o.Repo.IsAncestor(ctx, head.LastMainlineSHA, headSHA)
 		if aerr != nil || !ok {
+			current(ctx).set("reason", "ancestry")
 			return false, fmt.Errorf("blocked: HEAD (%s) does not contain last mainline commit %s.\n  Run `git pull --rebase` (or pass --ack-revert=<addr> to intentionally roll back)",
 				shortSHA(headSHA), shortSHA(head.LastMainlineSHA))
 		}
 	}
 	// 2. WIP lease collision check (expired WIP escalates to ErrWIPExpired -> exit 1; never auto-cleared).
 	if head.WIP != nil && !sameWorktree(head.WIP.Holder, actor) && !opts.TakeWIP {
+		current(ctx).set("reason", "wip_lease")
 		age := now.Sub(head.WIP.Since).Round(time.Second)
 		if head.WIP.IsExpired(now) {
 			return false, fmt.Errorf("%w (%w): WIP lease on %s held by %s/%s expired (age %s, ref %s); merge it to %s, run `yuba wip renew %s`, or `yuba wip drop %s`",
@@ -537,6 +572,7 @@ func (o *Orchestrator) validateStackGuards(
 		if !sameOwner {
 			ok, aerr := o.Repo.IsAncestor(ctx, head.LastAppliedSHA, headSHA)
 			if aerr != nil || !ok {
+				current(ctx).set("reason", "unmerged_commit")
 				owner := "another worktree"
 				if head.LastAppliedBy != nil {
 					owner = fmt.Sprintf("%s/%s", head.LastAppliedBy.Host, head.LastAppliedBy.Worktree)
@@ -571,6 +607,8 @@ func (o *Orchestrator) validateStackGuards(
 					stackName, dep, shortSHA(depHead.LiveOutputsSHA256))
 				continue
 			}
+			current(ctx).set("reason", "upstream_outputs")
+			current(ctx).set("upstream", dep)
 			if depWIPActive && depHead.WIP.IsExpired(now) {
 				return false, fmt.Errorf("%w (%w): upstream %s has expired WIP with divergent/unverified outputs (live=%s mainline=%s); resolve %s first",
 					ErrWIPExpired, ErrWIPBlocked, dep, shortSHA(depHead.LiveOutputsSHA256), shortSHA(depHead.MainlineOutputsSHA256), dep)
@@ -627,7 +665,9 @@ func (o *Orchestrator) runLocal(
 		leaseTTL := o.Cfg.Ledger.ParsedLeaseTTL()
 		deadline := time.Now().Add(opts.WaitLease)
 		for {
+			endAcquire := phase(ctx, "lease_acquire")
 			lease, leaseETag, err = o.Store.AcquireLease(ctx, stackName, runID, actor, leaseTTL)
+			endAcquire(err)
 			if err == nil {
 				break
 			}
@@ -701,9 +741,11 @@ func (o *Orchestrator) runLocal(
 	}
 
 	minTTL := st.ParsedMaxDuration(o.Cfg.Defaults.ParsedMaxDuration())
+	endPlanCreds := phase(ctx, "plan_credentials")
 	planCreds, err := creds.Resolve(ctx, o.Cfg, st.Credentials.Plan, creds.Request{
 		Phase: "plan", Stack: stackName, Context: "local", RepoDir: o.Cfg.RepoRoot,
 	}, minTTL, opts.IgnoreTTL)
+	endPlanCreds(err)
 	if err != nil {
 		return err
 	}
@@ -726,6 +768,7 @@ func (o *Orchestrator) runLocal(
 		sum *engine.PlanSummary
 	)
 	runPlanFn := func(dir string) error {
+		endPlan := phase(ctx, "plan")
 		var perr error
 		art, sum, perr = adp.Plan(ctx, st, engine.PlanOptions{
 			WorkDir: dir,
@@ -735,6 +778,7 @@ func (o *Orchestrator) runLocal(
 			Mode:    opts.Mode,
 			Out:     opts.Out,
 		})
+		endPlan(perr)
 		return perr
 	}
 
@@ -756,8 +800,13 @@ func (o *Orchestrator) runLocal(
 		AllowReplace: toSet(st.Gate.AllowReplace),
 		ProtectGlobs: st.Gate.Protect,
 	})
+	current(ctx).plan(sum, len(viols))
+	if art != nil {
+		current(ctx).set("targeted", art.Targeted)
+	}
 	printSummary(opts.Out, sum, viols)
 	if len(viols) > 0 {
+		current(ctx).set("reason", "plan_gate")
 		cleanupPlanCreds()
 		return fmt.Errorf("blocked by %s gate (%d violation(s))", opts.Mode, len(viols))
 	}
@@ -836,15 +885,18 @@ func (o *Orchestrator) runLocal(
 	// Interactive approval (unless profile/flag sets auto).
 	if !opts.AutoApprove && o.Cfg.Defaults.Approval != "auto" {
 		if !confirm(opts.In, opts.Out, fmt.Sprintf("Mint apply credentials and apply (%s)? [y/N]: ", opts.Mode)) {
+			current(ctx).set("outcome", "declined")
 			fmt.Fprintln(opts.Out, "aborted.")
 			return nil
 		}
 	}
 
 	// Mint APPLY credentials ONLY after human approval!
+	endApplyCreds := phase(ctx, "apply_credentials")
 	applyCreds, err := creds.Resolve(ctx, o.Cfg, st.Credentials.Apply, creds.Request{
 		Phase: "apply", Stack: stackName, Context: "local", RepoDir: o.Cfg.RepoRoot,
 	}, minTTL, opts.IgnoreTTL)
+	endApplyCreds(err)
 	if err != nil {
 		return err
 	}
@@ -874,12 +926,14 @@ func (o *Orchestrator) runLocal(
 		return fmt.Errorf("write pre-apply intent: %w", err)
 	}
 
+	endApply := phase(ctx, "apply")
 	applyRes, applyErr := adp.Apply(ctx, st, art, engine.ApplyOptions{
 		WorkDir: execDir,
 		Env:     applyEnv,
 		Out:     opts.Out,
 	})
 
+	endApply(applyErr)
 	finishedAt := time.Now().UTC()
 	status := "SUCCEEDED"
 	errStr := ""
@@ -927,9 +981,14 @@ func (o *Orchestrator) runLocal(
 	}
 	if applyRes != nil {
 		rec.AppliedAddrs = applyRes.AppliedAddrs
+		current(ctx).set("applied_count", len(applyRes.AppliedAddrs))
+		current(ctx).set("failed_count", len(applyRes.FailedAddrs))
 		rec.FailedAddrs = applyRes.FailedAddrs
 	}
-	_ = o.Store.PutRunRecord(ctx, stackName, rec)
+	if recordErr := o.Store.PutRunRecord(ctx, stackName, rec); recordErr != nil {
+		current(ctx).set("audit_write_failed", true)
+		fmt.Fprintln(opts.Out, "warning: could not persist apply audit record")
+	}
 
 	consumedUp := o.collectConsumedUpstreamOutputs(ctx, st)
 
@@ -1067,14 +1126,17 @@ func (o *Orchestrator) runRemote(
 		return err
 	}
 	minTTL := st.ParsedMaxDuration(o.Cfg.Defaults.ParsedMaxDuration())
+	endPlanCreds := phase(ctx, "plan_credentials")
 	planCreds, err := creds.Resolve(ctx, o.Cfg, st.Credentials.Plan, creds.Request{
 		Phase: "plan", Stack: stackName, Context: "remote", RepoDir: o.Cfg.RepoRoot,
 	}, minTTL, opts.IgnoreTTL)
+	endPlanCreds(err)
 	if err != nil {
 		return err
 	}
 
 	client := &runner.SSHClient{Target: rc}
+	endSubmit := phase(ctx, "remote_submit")
 	_, err = client.Submit(ctx, runner.SubmitMsg{
 		RunID:          runID,
 		RepoID:         o.Cfg.RepoID,
@@ -1095,15 +1157,23 @@ func (o *Orchestrator) runRemote(
 		Ledger:         &o.Cfg.Ledger,
 		BackendConfig:  st.BackendConfig,
 	})
+	endSubmit(err)
 	if err != nil {
 		return err
 	}
 
 	var gotSummary *runner.SummaryMsg
+	endPlan := phase(ctx, "remote_plan")
 	stMsg, err := client.Tail(ctx, runID, 0, opts.Out, func(sm runner.SummaryMsg) {
 		gotSummary = &sm
+		current(ctx).plan(sm.Summary, len(sm.Violations))
 		printSummary(opts.Out, sm.Summary, sm.Violations)
 	})
+	if err == nil && stMsg.State.IsTerminal() && stMsg.State != runner.StateSucceeded {
+		endPlan(errors.New("remote plan failed"))
+	} else {
+		endPlan(err)
+	}
 	if err != nil {
 		return err
 	}
@@ -1122,14 +1192,17 @@ func (o *Orchestrator) runRemote(
 
 	if !opts.AutoApprove && o.Cfg.Defaults.Approval != "auto" {
 		if !confirm(opts.In, opts.Out, "Mint apply credentials and approve remote run? [y/N]: ") {
+			current(ctx).set("outcome", "declined")
 			_, _ = client.Cancel(ctx, runID, "graceful")
 			return nil
 		}
 	}
 
+	endApplyCreds := phase(ctx, "apply_credentials")
 	applyCreds, err := creds.Resolve(ctx, o.Cfg, st.Credentials.Apply, creds.Request{
 		Phase: "apply", Stack: stackName, Context: "remote", RepoDir: o.Cfg.RepoRoot,
 	}, minTTL, opts.IgnoreTTL)
+	endApplyCreds(err)
 	if err != nil {
 		return err
 	}
@@ -1142,7 +1215,13 @@ func (o *Orchestrator) runRemote(
 		return err
 	}
 	fmt.Fprintf(opts.Out, "✓ approved remote run %s (safe to disconnect; re-attach with `yuba runs tail %s`)\n", runID, runID)
+	endApply := phase(ctx, "remote_apply")
 	finalSt, err := client.Tail(ctx, runID, stMsg.LogOffset, opts.Out, nil)
+	if err == nil && finalSt.State != runner.StateSucceeded {
+		endApply(errors.New("remote apply failed"))
+	} else {
+		endApply(err)
+	}
 	if err != nil {
 		return err
 	}
