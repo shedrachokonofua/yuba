@@ -3,6 +3,7 @@ package runner
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -273,6 +274,39 @@ func TestHelperRunnerProcess(t *testing.T) {
 		_, _, _ = ReadFrame(os.Stdin)
 		fmt.Fprintln(os.Stderr, "yuba: runner connection lost mid-call")
 		os.Exit(1)
+
+	case "exit-with-held-stderr":
+		if msg := os.Getenv("YUBA_HELPER_STDERR"); msg != "" {
+			fmt.Fprintln(os.Stderr, msg)
+		}
+		// Spawn a detached child that inherits ONLY stderr (like an ssh ProxyCommand helper)
+		// and keeps it open long after this parent process exits.
+		child := exec.Command(os.Args[0], "-test.run=^TestHelperRunnerProcess$")
+		child.Env = append(os.Environ(),
+			"GO_WANT_YUBA_RUNNER_HELPER=1",
+			"YUBA_HELPER_MODE=hold-stderr",
+		)
+		child.Stdin = nil
+		child.Stdout = nil
+		child.Stderr = os.Stderr
+		if err := child.Start(); err != nil {
+			fmt.Fprintf(os.Stderr, "spawn hold-stderr failed: %v\n", err)
+			os.Exit(2)
+		}
+		if pidFile := os.Getenv("YUBA_HELPER_PID_FILE"); pidFile != "" {
+			_ = os.WriteFile(pidFile, []byte(strconv.Itoa(child.Process.Pid)), 0o600)
+		}
+		code := 255
+		if raw := os.Getenv("YUBA_HELPER_EXIT"); raw != "" {
+			if n, err := strconv.Atoi(raw); err == nil {
+				code = n
+			}
+		}
+		os.Exit(code)
+
+	case "hold-stderr":
+		time.Sleep(30 * time.Second)
+		os.Exit(0)
 
 	default:
 		fmt.Fprintf(os.Stderr, "unknown helper mode %q\n", mode)
@@ -669,4 +703,273 @@ func TestServeSSHBridgeReportsErrorsToClient(t *testing.T) {
 			t.Fatalf("expected propagated supervisor unauthorized error, got: %+v", e)
 		}
 	})
+}
+
+func killHelperPIDFile(t *testing.T, pidFile string) {
+	t.Helper()
+	t.Cleanup(func() {
+		raw, err := os.ReadFile(pidFile)
+		if err != nil {
+			return
+		}
+		pid, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+		if err != nil || pid <= 0 {
+			return
+		}
+		if proc, err := os.FindProcess(pid); err == nil {
+			_ = proc.Kill()
+		}
+	})
+}
+
+func TestSSHClientCleanupDoesNotHangWhenHelperHoldsStderr(t *testing.T) {
+	t.Run("ssh_exits_255_while_proxy_helper_holds_stderr_open", func(t *testing.T) {
+		pidFile := filepath.Join(t.TempDir(), "holder.pid")
+		killHelperPIDFile(t, pidFile)
+
+		client := &SSHClient{
+			Target: config.Runner{SSH: "yuba@192.168.2.241"},
+			CommandFactory: helperCommandFactory(t, "exit-with-held-stderr",
+				"YUBA_HELPER_PID_FILE="+pidFile,
+				"YUBA_HELPER_EXIT=255",
+				"YUBA_HELPER_STDERR=proxy helper failed: connection reset by peer",
+			),
+		}
+
+		start := time.Now()
+		_, err := client.Status(context.Background(), "r_held_255")
+		elapsed := time.Since(start)
+		if err == nil {
+			t.Fatal("expected handshake error when ssh exits before hello")
+		}
+		if elapsed > 4*time.Second {
+			t.Fatalf("cleanup hung for %v (expected WaitDelay to bound pipe drain well below 30s holder)", elapsed)
+		}
+		msg := err.Error()
+		for _, want := range []string{"EOF", "exit status 255", "proxy helper failed: connection reset by peer"} {
+			if !strings.Contains(msg, want) {
+				t.Fatalf("expected error to contain %q, got: %s", want, msg)
+			}
+		}
+	})
+
+	t.Run("ssh_exits_0_while_proxy_helper_holds_stderr_open", func(t *testing.T) {
+		pidFile := filepath.Join(t.TempDir(), "holder.pid")
+		killHelperPIDFile(t, pidFile)
+
+		client := &SSHClient{
+			Target: config.Runner{SSH: "yuba@192.168.2.241"},
+			CommandFactory: helperCommandFactory(t, "exit-with-held-stderr",
+				"YUBA_HELPER_PID_FILE="+pidFile,
+				"YUBA_HELPER_EXIT=0",
+				"YUBA_HELPER_STDERR=proxy exited early",
+			),
+		}
+
+		start := time.Now()
+		_, err := client.Status(context.Background(), "r_held_0")
+		elapsed := time.Since(start)
+		if err == nil {
+			t.Fatal("expected handshake error when ssh exits before hello")
+		}
+		if elapsed > 4*time.Second {
+			t.Fatalf("cleanup hung for %v (expected WaitDelay to bound pipe drain well below 30s holder)", elapsed)
+		}
+		msg := err.Error()
+		for _, want := range []string{"EOF", "proxy exited early"} {
+			if !strings.Contains(msg, want) {
+				t.Fatalf("expected error to contain %q, got: %s", want, msg)
+			}
+		}
+	})
+
+	t.Run("held_stderr_with_secret_returns_promptly_and_redacts", func(t *testing.T) {
+		pidFile := filepath.Join(t.TempDir(), "holder.pid")
+		killHelperPIDFile(t, pidFile)
+
+		secretJWT := strings.Join([]string{
+			base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"HS256","typ":"JWT"}`)),
+			base64.RawURLEncoding.EncodeToString([]byte(`{"sub":"yuba-client"}`)),
+			base64.RawURLEncoding.EncodeToString([]byte("synthetic-test-signature-bytes-012345")),
+		}, ".")
+		client := &SSHClient{
+			Target: config.Runner{SSH: "yuba@192.168.2.241"},
+			CommandFactory: helperCommandFactory(t, "exit-with-held-stderr",
+				"YUBA_HELPER_PID_FILE="+pidFile,
+				"YUBA_HELPER_EXIT=255",
+				"YUBA_HELPER_STDERR=proxy auth failed: Authorization: Bearer "+secretJWT,
+			),
+		}
+
+		start := time.Now()
+		_, err := client.Status(context.Background(), "r_held_secret")
+		elapsed := time.Since(start)
+		if err == nil {
+			t.Fatal("expected handshake error")
+		}
+		if elapsed > 4*time.Second {
+			t.Fatalf("cleanup hung for %v", elapsed)
+		}
+		msg := err.Error()
+		if strings.Contains(msg, secretJWT) || strings.Contains(msg, "eyJhbGci") {
+			t.Fatalf("secret JWT leaked into error: %s", msg)
+		}
+		for _, want := range []string{"proxy auth failed", "Authorization: Bearer [REDACTED]"} {
+			if !strings.Contains(msg, want) {
+				t.Fatalf("expected error to contain %q, got: %s", want, msg)
+			}
+		}
+	})
+}
+
+func TestRedactStderr(t *testing.T) {
+	jwt := strings.Join([]string{
+		base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"HS256","typ":"JWT"}`)),
+		base64.RawURLEncoding.EncodeToString([]byte(`{"sub":"1234567890","name":"alice"}`)),
+		base64.RawURLEncoding.EncodeToString([]byte("synthetic-jwt-signature-payload-987654")),
+	}, ".")
+	hexTok := strings.Repeat("9f86d081", 5)
+	b64Padded := base64.StdEncoding.EncodeToString([]byte("synthetic-access-token-value-123456"))
+	b64Std := "Ab3+Cd4/Ef5Gh6Ij7Kl8Mn9Op0Qr1St2Uv3Wx4Yz5"
+	b64URL := "K7gNU3sdo-OL0wNhqoVWhr3g6s1xYv72ol_pe_Unols"
+	basicUserPass := base64.StdEncoding.EncodeToString([]byte("user:pass"))
+	basicAdminPass := base64.StdEncoding.EncodeToString([]byte("admin:secret"))
+	ghTok := "ghp" + "_" + strings.Repeat("1a2b3c4d", 5)
+	glTok := "glpat" + "-" + strings.Repeat("abcd1234", 3)
+	awsKeyID := "AKIA" + "IOSFODNN7EXAMPLE"
+	awsSecret := base64.StdEncoding.EncodeToString([]byte("synthetic-aws-secret-key-val-0"))
+	pemBody := base64.StdEncoding.EncodeToString([]byte("synthetic-openssh-private-key-material"))
+
+	tests := []struct {
+		name        string
+		in          string
+		wantContain []string
+		wantAbsent  []string
+		wantExact   string
+	}{
+		{
+			name:        "bearer_and_proxy_authorization_headers",
+			in:          "proxy: Authorization: Bearer my-access-token-12345; Proxy-Authorization: Basic " + basicUserPass,
+			wantContain: []string{"Authorization: Bearer [REDACTED]", "Proxy-Authorization: Basic [REDACTED]"},
+			wantAbsent:  []string{"my-access-token-12345", basicUserPass},
+		},
+		{
+			name:        "standalone_bearer_and_basic",
+			in:          `proxy -H "Authorization: Bearer tok_val_99" failed; fallback Basic ` + basicAdminPass,
+			wantContain: []string{`"Authorization: Bearer [REDACTED]"`, "Basic [REDACTED]"},
+			wantAbsent:  []string{"tok_val_99", basicAdminPass},
+		},
+		{
+			name:        "key_value_env_query_headers_and_flags",
+			in:          `https://proxy.example.com/auth?access_token=tok12345&host=10.0.0.1 AWS_SECRET_ACCESS_KEY=` + awsSecret + ` password="my secret pass" key=plainsecret X-API-Key: hdrsecret --token flagsecret`,
+			wantContain: []string{"access_token=[REDACTED]&host=10.0.0.1", "AWS_SECRET_ACCESS_KEY=[REDACTED]", `password="[REDACTED]"`, "key=[REDACTED]", "X-API-Key: [REDACTED]", "--token [REDACTED]"},
+			wantAbsent:  []string{"tok12345", awsSecret, "my secret pass", "plainsecret", "hdrsecret", "flagsecret"},
+		},
+		{
+			name:        "json_secret_fields",
+			in:          `{"access_token": "tok_json_123", "client_secret": "sec_json_456", "user": "alice"}`,
+			wantContain: []string{`"access_token": "[REDACTED]"`, `"client_secret": "[REDACTED]"`, `"user": "alice"`},
+			wantAbsent:  []string{"tok_json_123", "sec_json_456"},
+		},
+		{
+			name:        "url_userinfo_credentials",
+			in:          "connect https://alice:s3cr3tpass@proxy.internal:8443/tunnel failed",
+			wantContain: []string{"https://alice:[REDACTED]@proxy.internal:8443/tunnel"},
+			wantAbsent:  []string{"s3cr3tpass"},
+		},
+		{
+			name:        "bare_jwt",
+			in:          "proxy rejected token " + jwt + " (expired)",
+			wantContain: []string{"proxy rejected token [REDACTED] (expired)"},
+			wantAbsent:  []string{"eyJhbGci", jwt},
+		},
+		{
+			name:        "provider_prefixes",
+			in:          "failed using " + ghTok + " and " + awsKeyID + " and " + glTok,
+			wantContain: []string{"failed using [REDACTED] and [REDACTED] and [REDACTED]"},
+			wantAbsent:  []string{ghTok, awsKeyID, glTok},
+		},
+		{
+			name:        "pem_private_key",
+			in:          "bad key:\n-----BEGIN OPENSSH PRIVATE KEY-----\n" + pemBody + "\n-----END OPENSSH PRIVATE KEY-----\ndone",
+			wantContain: []string{"bad key:\n[REDACTED]\ndone"},
+			wantAbsent:  []string{"BEGIN OPENSSH PRIVATE KEY", pemBody},
+		},
+		{
+			name:        "long_hex_and_0x_hex",
+			in:          "digest " + hexTok + " and 0xdeadbeefcafebabedeadbeefcafebabe failed",
+			wantContain: []string{"digest [REDACTED] and [REDACTED] failed"},
+			wantAbsent:  []string{hexTok, "deadbeefcafebabedeadbeefcafebabe"},
+		},
+		{
+			name:        "long_base64_and_base64url",
+			in:          "vals " + b64Padded + " " + b64Std + " " + b64URL + " path /sessions/" + b64URL + "/connect",
+			wantContain: []string{"vals [REDACTED] [REDACTED] [REDACTED] path /sessions/[REDACTED]/connect"},
+			wantAbsent:  []string{b64Padded, b64Std, b64URL},
+		},
+		{
+			name:      "preserves_normal_ssh_and_runner_diagnostics",
+			in:        "yuba@192.168.2.241: Permission denied (publickey). Basic authentication failed. Host key verification failed.",
+			wantExact: "yuba@192.168.2.241: Permission denied (publickey). Basic authentication failed. Host key verification failed.",
+		},
+		{
+			name:      "preserves_unix_and_nix_paths_and_env_names",
+			in:        `dial unix /run/yuba-run/r_probe_readonly/control.sock; Load key "/Users/alice/.ssh/id_ed25519": bad permissions; /nix/store/gkmln4m86jndva889dxrqicsr9nc6g62-yuba-0.2.4/bin/yuba; YUBA_RUNNER_MANAGEMENT_STACK_HOST`,
+			wantExact: `dial unix /run/yuba-run/r_probe_readonly/control.sock; Load key "/Users/alice/.ssh/id_ed25519": bad permissions; /nix/store/gkmln4m86jndva889dxrqicsr9nc6g62-yuba-0.2.4/bin/yuba; YUBA_RUNNER_MANAGEMENT_STACK_HOST`,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := redactStderr(tc.in)
+			if tc.wantExact != "" && got != tc.wantExact {
+				t.Fatalf("redactStderr mismatch:\n got: %q\nwant: %q", got, tc.wantExact)
+			}
+			for _, want := range tc.wantContain {
+				if !strings.Contains(got, want) {
+					t.Fatalf("expected redacted output to contain %q, got: %q", want, got)
+				}
+			}
+			for _, absent := range tc.wantAbsent {
+				if strings.Contains(got, absent) {
+					t.Fatalf("secret %q leaked in redacted output: %q", absent, got)
+				}
+			}
+			// Redaction must be idempotent.
+			if again := redactStderr(got); again != got {
+				t.Fatalf("redactStderr not idempotent:\n once: %q\ntwice: %q", got, again)
+			}
+		})
+	}
+}
+
+func TestSSHClientRedactsSecretsInStderr(t *testing.T) {
+	jwt := strings.Join([]string{
+		base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"HS256","typ":"JWT"}`)),
+		base64.RawURLEncoding.EncodeToString([]byte(`{"sub":"proxy"}`)),
+		base64.RawURLEncoding.EncodeToString([]byte("synthetic-proxy-signature-bytes-012345")),
+	}, ".")
+	hexVal := strings.Repeat("0123456789abcdef", 2) + "01234567"
+	b64Val := base64.StdEncoding.EncodeToString([]byte("synthetic-bearer-payload-123456"))
+	rawStderr := fmt.Sprintf("proxy failed: Authorization: Bearer synthetic-bearer-999 access_token=kv-val-888 jwt=%s raw=%s b64=%s", jwt, hexVal, b64Val)
+
+	client := &SSHClient{
+		Target:         config.Runner{SSH: "yuba@192.168.2.241"},
+		CommandFactory: helperCommandFactory(t, "ssh-fail-stderr", "YUBA_HELPER_STDERR="+rawStderr),
+	}
+	_, err := client.Status(context.Background(), "r_redact")
+	if err == nil {
+		t.Fatal("expected error on ssh failure")
+	}
+	msg := err.Error()
+	for _, secret := range []string{"synthetic-bearer-999", "kv-val-888", jwt, hexVal, b64Val} {
+		if strings.Contains(msg, secret) {
+			t.Fatalf("secret %q leaked into client error: %s", secret, msg)
+		}
+	}
+	for _, want := range []string{"EOF", "exit status 255", "proxy failed:", "[REDACTED]"} {
+		if !strings.Contains(msg, want) {
+			t.Fatalf("expected client error to contain %q, got: %s", want, msg)
+		}
+	}
 }

@@ -20,6 +20,7 @@ import (
 const (
 	maxStderrBytes   = 64 * 1024
 	defaultCloseWait = 2 * time.Second
+	defaultWaitDelay = 500 * time.Millisecond
 )
 
 var unexpandedEnvRe = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)\}`)
@@ -160,7 +161,7 @@ func formatTransportErr(op, target string, err, waitErr error, stderr string) er
 	if waitErr != nil {
 		details = append(details, waitErr.Error())
 	}
-	if stderr != "" {
+	if stderr = redactStderr(strings.TrimSpace(stderr)); stderr != "" {
 		details = append(details, "stderr: "+stderr)
 	}
 	if len(details) > 0 {
@@ -185,6 +186,9 @@ func (c *SSHClient) open(ctx context.Context) (*sshConn, error) {
 		cmd = c.CommandFactory(ctx, args)
 	} else {
 		cmd = exec.CommandContext(ctx, "ssh", args...)
+	}
+	if cmd.WaitDelay == 0 {
+		cmd.WaitDelay = defaultWaitDelay
 	}
 
 	stdin, err := cmd.StdinPipe()
