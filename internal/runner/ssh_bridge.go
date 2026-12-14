@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -12,6 +13,60 @@ import (
 	"path/filepath"
 	"strings"
 )
+
+// BridgeConfig configures ServeSSHBridgeWithConfig. Zero values use production defaults.
+type BridgeConfig struct {
+	ProtoVersion   int    // defaults to ProtocolVersion
+	RunnerVersion  string // defaults to BuildVersion
+	ControlSockDir string // defaults to "/run/yuba-run"
+	StartUnit      func(ctx context.Context, runID string) error
+	StopUnit       func(ctx context.Context, runID string) error
+}
+
+func (c BridgeConfig) protoVersion() int {
+	if c.ProtoVersion > 0 {
+		return c.ProtoVersion
+	}
+	return ProtocolVersion
+}
+
+func (c BridgeConfig) runnerVersion() string {
+	if strings.TrimSpace(c.RunnerVersion) != "" {
+		return c.RunnerVersion
+	}
+	return BuildVersion
+}
+
+func (c BridgeConfig) controlSockPath(runID string) string {
+	dir := c.ControlSockDir
+	if dir == "" {
+		dir = "/run/yuba-run"
+	}
+	return filepath.Join(dir, runID, "control.sock")
+}
+
+func (c BridgeConfig) startUnit(ctx context.Context, runID string) error {
+	if c.StartUnit != nil {
+		return c.StartUnit(ctx, runID)
+	}
+	unit := fmt.Sprintf("yuba-run@%s.service", runID)
+	if out, err := exec.CommandContext(ctx, "systemctl", "start", unit).CombinedOutput(); err != nil {
+		msg := strings.TrimSpace(string(out))
+		if msg == "" {
+			msg = err.Error()
+		}
+		return errors.New(msg)
+	}
+	return nil
+}
+
+func (c BridgeConfig) stopUnit(ctx context.Context, runID string) error {
+	if c.StopUnit != nil {
+		return c.StopUnit(ctx, runID)
+	}
+	unit := fmt.Sprintf("yuba-run@%s.service", runID)
+	return exec.CommandContext(ctx, "systemctl", "stop", unit).Run()
+}
 
 // ExtractSSHKeyID reads SSH_USER_AUTH (populated by `ExposeAuthInfo yes` in sshd_config)
 // to attribute actions to the real SSH certificate KeyId instead of the shared `yuba` account.
@@ -43,29 +98,58 @@ func ExtractSSHKeyID() string {
 // It speaks the length-prefixed wire protocol over stdin/stdout, starts `yuba-run@<id>.service`
 // via polkit-scoped `systemctl`, and proxies frames to `/run/yuba-run/<id>/control.sock`.
 func ServeSSHBridge(ctx context.Context, r io.Reader, w io.Writer) error {
+	return ServeSSHBridgeWithConfig(ctx, r, w, BridgeConfig{})
+}
+
+// ServeSSHBridgeWithConfig runs the SSH bridge with explicit configuration (primarily for tests).
+func ServeSSHBridgeWithConfig(ctx context.Context, r io.Reader, w io.Writer, cfg BridgeConfig) (retErr error) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			msg := fmt.Sprintf("runner ssh-bridge panic: %v", rec)
+			_ = WriteFrame(w, FrameError, ErrorMsg{Code: "runner_panic", Message: msg})
+			retErr = errors.New(msg)
+		}
+	}()
+
 	keyID := ExtractSSHKeyID()
+	wantProto := cfg.protoVersion()
+	runnerVer := cfg.runnerVersion()
 
 	typ, body, err := ReadFrame(r)
 	if err != nil {
-		return err
+		if errors.Is(err, io.EOF) {
+			return fmt.Errorf("handshake read failed: %w (no hello frame received)", err)
+		}
+		_ = WriteFrame(w, FrameError, ErrorMsg{Code: "handshake_failed", Message: err.Error()})
+		return fmt.Errorf("handshake read failed: %w", err)
 	}
 	if typ != FrameHello {
-		return WriteFrame(w, FrameError, ErrorMsg{Code: "expected_hello", Message: "first frame must be hello"})
+		msg := fmt.Sprintf("first frame must be hello (got type=%d)", typ)
+		_ = WriteFrame(w, FrameError, ErrorMsg{Code: "expected_hello", Message: msg})
+		return errors.New(msg)
 	}
 	var hello HelloMsg
-	if err := json.Unmarshal(body, &hello); err != nil || hello.Proto != ProtocolVersion {
-		return WriteFrame(w, FrameError, ErrorMsg{Code: "proto_mismatch", Message: "unsupported protocol version"})
+	if err := json.Unmarshal(body, &hello); err != nil {
+		msg := fmt.Sprintf("invalid hello payload: %v", err)
+		_ = WriteFrame(w, FrameError, ErrorMsg{Code: "bad_hello", Message: msg})
+		return errors.New(msg)
 	}
-	if err := WriteFrame(w, FrameHello, HelloMsg{Proto: ProtocolVersion, Role: "ssh-bridge"}); err != nil {
+	if hello.Proto != wantProto {
+		msg := formatProtoMismatch(hello.Proto, hello.Version, wantProto, runnerVer)
+		_ = WriteFrame(w, FrameError, ErrorMsg{Code: "proto_mismatch", Message: msg})
+		return errors.New(msg)
+	}
+	if err := WriteFrame(w, FrameHello, HelloMsg{Proto: wantProto, Role: "ssh-bridge", Version: runnerVer}); err != nil {
 		return err
 	}
 
 	for {
 		typ, body, err := ReadFrame(r)
 		if err != nil {
-			if err == io.EOF {
+			if errors.Is(err, io.EOF) {
 				return nil
 			}
+			_ = WriteFrame(w, FrameError, ErrorMsg{Code: "read_failed", Message: err.Error()})
 			return err
 		}
 
@@ -79,12 +163,11 @@ func ServeSSHBridge(ctx context.Context, r io.Reader, w io.Writer) error {
 			if keyID != "" {
 				sub.Actor.KeyID = keyID
 			}
-			unit := fmt.Sprintf("yuba-run@%s.service", sub.RunID)
-			if out, err := exec.CommandContext(ctx, "systemctl", "start", unit).CombinedOutput(); err != nil {
-				_ = WriteFrame(w, FrameError, ErrorMsg{Code: "unit_start_failed", Message: strings.TrimSpace(string(out))})
+			if err := cfg.startUnit(ctx, sub.RunID); err != nil {
+				_ = WriteFrame(w, FrameError, ErrorMsg{Code: "unit_start_failed", Message: err.Error()})
 				continue
 			}
-			if err := proxySingleFrame(sub.RunID, FrameSubmit, sub, w); err != nil {
+			if err := cfg.proxySingleFrame(sub.RunID, FrameSubmit, sub, w); err != nil {
 				_ = WriteFrame(w, FrameError, ErrorMsg{Code: "proxy_failed", Message: err.Error()})
 			}
 
@@ -97,7 +180,7 @@ func ServeSSHBridge(ctx context.Context, r io.Reader, w io.Writer) error {
 			if keyID != "" {
 				app.Actor.KeyID = keyID
 			}
-			if err := proxySingleFrame(app.RunID, FrameApprove, app, w); err != nil {
+			if err := cfg.proxySingleFrame(app.RunID, FrameApprove, app, w); err != nil {
 				_ = WriteFrame(w, FrameError, ErrorMsg{Code: "proxy_failed", Message: err.Error()})
 			}
 
@@ -108,17 +191,19 @@ func ServeSSHBridge(ctx context.Context, r io.Reader, w io.Writer) error {
 				continue
 			}
 			if c.Mode == "kill" {
-				unit := fmt.Sprintf("yuba-run@%s.service", c.RunID)
-				_ = exec.CommandContext(ctx, "systemctl", "stop", unit).Run()
+				_ = cfg.stopUnit(ctx, c.RunID)
 			}
-			if err := proxySingleFrame(c.RunID, FrameCancel, c, w); err != nil {
+			if err := cfg.proxySingleFrame(c.RunID, FrameCancel, c, w); err != nil {
 				_ = WriteFrame(w, FrameError, ErrorMsg{Code: "proxy_failed", Message: err.Error()})
 			}
 
 		case FrameStatus:
 			var st StatusMsg
-			_ = json.Unmarshal(body, &st)
-			if err := proxySingleFrame(st.RunID, FrameStatus, st, w); err != nil {
+			if err := json.Unmarshal(body, &st); err != nil {
+				_ = WriteFrame(w, FrameError, ErrorMsg{Code: "bad_status", Message: err.Error()})
+				continue
+			}
+			if err := cfg.proxySingleFrame(st.RunID, FrameStatus, st, w); err != nil {
 				_ = WriteFrame(w, FrameError, ErrorMsg{Code: "proxy_failed", Message: err.Error()})
 			}
 
@@ -128,29 +213,65 @@ func ServeSSHBridge(ctx context.Context, r io.Reader, w io.Writer) error {
 				_ = WriteFrame(w, FrameError, ErrorMsg{Code: "bad_attach", Message: err.Error()})
 				continue
 			}
-			if err := proxyStream(att.RunID, att, w); err != nil {
+			if err := cfg.proxyStream(att.RunID, att, w); err != nil {
 				_ = WriteFrame(w, FrameError, ErrorMsg{Code: "stream_failed", Message: err.Error()})
 			}
+
+		default:
+			_ = WriteFrame(w, FrameError, ErrorMsg{
+				Code:    "unsupported_frame",
+				Message: fmt.Sprintf("unsupported frame type %d (runner proto=%d version=%s)", typ, wantProto, versionLabel(runnerVer)),
+			})
 		}
 	}
 }
 
-func controlSockPath(runID string) string {
-	return filepath.Join("/run/yuba-run", runID, "control.sock")
+func (c BridgeConfig) dialSupervisor(runID string) (net.Conn, error) {
+	conn, err := net.Dial("unix", c.controlSockPath(runID))
+	if err != nil {
+		return nil, err
+	}
+	wantProto := c.protoVersion()
+	bridgeVer := c.runnerVersion()
+	if err := WriteFrame(conn, FrameHello, HelloMsg{Proto: wantProto, Role: "ssh-bridge", Version: bridgeVer}); err != nil {
+		_ = conn.Close()
+		return nil, fmt.Errorf("supervisor handshake write failed: %w", err)
+	}
+	htyp, hbody, err := ReadFrame(conn)
+	if err != nil {
+		_ = conn.Close()
+		return nil, fmt.Errorf("supervisor handshake failed: %w", err)
+	}
+	if htyp == FrameError {
+		_ = conn.Close()
+		var e ErrorMsg
+		if json.Unmarshal(hbody, &e) == nil && (e.Code != "" || e.Message != "") {
+			return nil, fmt.Errorf("supervisor handshake rejected (%s): %s", e.Code, e.Message)
+		}
+		return nil, fmt.Errorf("supervisor handshake rejected: %s", string(hbody))
+	}
+	if htyp != FrameHello {
+		_ = conn.Close()
+		return nil, fmt.Errorf("supervisor handshake failed: unexpected frame type %d", htyp)
+	}
+	var srvHello HelloMsg
+	if err := json.Unmarshal(hbody, &srvHello); err != nil {
+		_ = conn.Close()
+		return nil, fmt.Errorf("supervisor handshake failed: invalid hello payload: %w", err)
+	}
+	if srvHello.Proto != wantProto {
+		_ = conn.Close()
+		return nil, errors.New(formatProtoMismatch(wantProto, bridgeVer, srvHello.Proto, srvHello.Version))
+	}
+	return conn, nil
 }
 
-func proxySingleFrame(runID string, typ FrameType, payload any, out io.Writer) error {
-	conn, err := net.Dial("unix", controlSockPath(runID))
+func (c BridgeConfig) proxySingleFrame(runID string, typ FrameType, payload any, out io.Writer) error {
+	conn, err := c.dialSupervisor(runID)
 	if err != nil {
 		return err
 	}
-	defer conn.Close()
-	if err := WriteFrame(conn, FrameHello, HelloMsg{Proto: ProtocolVersion}); err != nil {
-		return err
-	}
-	if _, _, err := ReadFrame(conn); err != nil {
-		return err
-	}
+	defer func() { _ = conn.Close() }()
 	if err := WriteFrame(conn, typ, payload); err != nil {
 		return err
 	}
@@ -162,25 +283,19 @@ func proxySingleFrame(runID string, typ FrameType, payload any, out io.Writer) e
 	return WriteFrame(out, rtyp, raw)
 }
 
-func proxyStream(runID string, att AttachMsg, out io.Writer) error {
-	conn, err := net.Dial("unix", controlSockPath(runID))
+func (c BridgeConfig) proxyStream(runID string, att AttachMsg, out io.Writer) error {
+	conn, err := c.dialSupervisor(runID)
 	if err != nil {
 		return err
 	}
-	defer conn.Close()
-	if err := WriteFrame(conn, FrameHello, HelloMsg{Proto: ProtocolVersion}); err != nil {
-		return err
-	}
-	if _, _, err := ReadFrame(conn); err != nil {
-		return err
-	}
+	defer func() { _ = conn.Close() }()
 	if err := WriteFrame(conn, FrameAttach, att); err != nil {
 		return err
 	}
 	for {
 		rtyp, rbody, err := ReadFrame(conn)
 		if err != nil {
-			if err == io.EOF {
+			if errors.Is(err, io.EOF) {
 				return nil
 			}
 			return err
@@ -189,7 +304,7 @@ func proxyStream(runID string, att AttachMsg, out io.Writer) error {
 		if err := WriteFrame(out, rtyp, raw); err != nil {
 			return err
 		}
-		if rtyp == FrameStatus {
+		if rtyp == FrameStatus || rtyp == FrameError {
 			return nil
 		}
 	}

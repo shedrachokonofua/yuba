@@ -136,11 +136,18 @@ func (s *Supervisor) handleConn(ctx context.Context, conn net.Conn) {
 		switch typ {
 		case FrameHello:
 			var h HelloMsg
-			if err := json.Unmarshal(body, &h); err != nil || h.Proto != ProtocolVersion {
-				_ = WriteFrame(conn, FrameError, ErrorMsg{Code: "proto_mismatch", Message: "unsupported protocol version"})
+			if err := json.Unmarshal(body, &h); err != nil {
+				_ = WriteFrame(conn, FrameError, ErrorMsg{Code: "bad_hello", Message: fmt.Sprintf("invalid hello payload: %v", err)})
 				return
 			}
-			_ = WriteFrame(conn, FrameHello, HelloMsg{Proto: ProtocolVersion, Role: "supervisor"})
+			if h.Proto != ProtocolVersion {
+				_ = WriteFrame(conn, FrameError, ErrorMsg{
+					Code:    "proto_mismatch",
+					Message: formatProtoMismatch(h.Proto, h.Version, ProtocolVersion, BuildVersion),
+				})
+				return
+			}
+			_ = WriteFrame(conn, FrameHello, HelloMsg{Proto: ProtocolVersion, Role: "supervisor", Version: BuildVersion})
 
 		case FrameSubmit:
 			var req SubmitMsg
@@ -201,6 +208,12 @@ func (s *Supervisor) handleConn(ctx context.Context, conn net.Conn) {
 			}
 			s.streamLog(ctx, conn, msg.Offset)
 			return
+
+		default:
+			_ = WriteFrame(conn, FrameError, ErrorMsg{
+				Code:    "unsupported_frame",
+				Message: fmt.Sprintf("unsupported frame type %d (supervisor proto=%d version=%s)", typ, ProtocolVersion, versionLabel(BuildVersion)),
+			})
 		}
 	}
 }

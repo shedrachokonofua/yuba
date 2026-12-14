@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sort"
 	"syscall"
 	"text/tabwriter"
 	"time"
@@ -38,6 +39,7 @@ func main() {
 }
 
 func newRootCmd() *cobra.Command {
+	runner.BuildVersion = version
 	var profileFlag string
 
 	root := &cobra.Command{
@@ -160,6 +162,19 @@ stacks:
 					} else {
 						fmt.Fprintf(out, "✓ stack %s: lockfile present\n", name)
 					}
+				}
+			}
+			runnerNames := make([]string, 0, len(cfg.Runners))
+			for name := range cfg.Runners {
+				runnerNames = append(runnerNames, name)
+			}
+			sort.Strings(runnerNames)
+			for _, name := range runnerNames {
+				rc := cfg.Runners[name]
+				if rerr := runner.ValidateTarget(rc); rerr != nil {
+					fmt.Fprintf(out, "⚠ runner %s: %v\n", name, rerr)
+				} else {
+					fmt.Fprintf(out, "✓ runner %s: ssh target %s\n", name, rc.SSH)
 				}
 			}
 			return nil
