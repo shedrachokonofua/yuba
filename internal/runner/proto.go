@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"strings"
 	"time"
 
 	"github.com/shedrachokonofua/yuba/internal/config"
@@ -14,6 +15,10 @@ import (
 )
 
 const ProtocolVersion = 1
+
+// BuildVersion is the yuba binary version advertised in HelloMsg frames.
+// cmd/yuba sets this from its ldflags-injected version at startup.
+var BuildVersion = "dev"
 
 type FrameType uint8
 
@@ -33,8 +38,23 @@ const (
 const maxFrameBytes = 128 * 1024 * 1024 // 128 MiB cap
 
 type HelloMsg struct {
-	Proto int    `json:"proto"`
-	Role  string `json:"role,omitempty"`
+	Proto   int    `json:"proto"`
+	Role    string `json:"role,omitempty"`
+	Version string `json:"version,omitempty"`
+}
+
+func versionLabel(v string) string {
+	if strings.TrimSpace(v) == "" {
+		return "unknown"
+	}
+	return v
+}
+
+func formatProtoMismatch(clientProto int, clientVersion string, runnerProto int, runnerVersion string) string {
+	return fmt.Sprintf(
+		"protocol version mismatch: client proto=%d (version=%s), runner proto=%d (version=%s); upgrade client or runner so both speak the same protocol",
+		clientProto, versionLabel(clientVersion), runnerProto, versionLabel(runnerVersion),
+	)
 }
 
 type SubmitMsg struct {
