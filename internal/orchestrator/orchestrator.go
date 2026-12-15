@@ -70,7 +70,9 @@ func (o *Orchestrator) pollInterval() time.Duration {
 }
 
 func NewRunID() string {
-	var b [16]byte
+	// The NixOS runner uses yuba-%i as its dynamic user name. Leave room
+	// for both prefixes within 31 bytes while keeping 96 bits of entropy.
+	var b [12]byte
 	_, _ = rand.Read(b[:])
 	return "r_" + hex.EncodeToString(b[:])
 }

@@ -66,3 +66,10 @@ func TestWIPDigestBindsStackAndWatchedInputs(t *testing.T) {
 		}
 	}
 }
+
+func TestRunIDFitsDynamicUser(t *testing.T) {
+	id := NewRunID()
+	if len("yuba-"+id) > 31 || len(id) != len("r_")+24 || id[:2] != "r_" {
+		t.Fatalf("unexpected run ID for yuba-%%i dynamic user: %q", id)
+	}
+}
