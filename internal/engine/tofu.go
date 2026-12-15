@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -14,6 +15,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/shedrachokonofua/yuba/internal/config"
 	"github.com/shedrachokonofua/yuba/internal/ledger"
@@ -255,15 +257,21 @@ func (t *TofuAdapter) Plan(ctx context.Context, st config.StackConfig, opts Plan
 	if err != nil {
 		return nil, nil, err
 	}
+	cleanup := func() { _ = os.RemoveAll(planDir) }
+	keep := false
+	defer func() {
+		if !keep {
+			cleanup()
+		}
+	}()
 	planFile := filepath.Join(planDir, "plan.bin")
 
 	runFullPlan := func() error {
-		cmd := exec.CommandContext(ctx, "tofu", "plan", "-input=false", "-out="+planFile)
+		cmd := exec.CommandContext(ctx, "tofu", "plan", "-lock-timeout=30s", "-input=false", "-out="+planFile)
 		cmd.Dir = stackDir
 		cmd.Env = env
 		cmd.Stdout = opts.Out
-		cmd.Stderr = opts.Out
-		if err := cmd.Run(); err != nil {
+		if err := runPlanCommand(cmd, opts.Out); err != nil {
 			return fmt.Errorf("tofu plan: %w", err)
 		}
 		return nil
@@ -284,22 +292,23 @@ func (t *TofuAdapter) Plan(ctx context.Context, st config.StackConfig, opts Plan
 		}
 		targeted = true
 		explicitTargeted = true
-		args := []string{"plan", "-input=false", "-target-file=" + targetFile, "-out=" + planFile}
+		args := []string{"plan", "-lock-timeout=30s", "-input=false", "-target-file=" + targetFile, "-out=" + planFile}
 		cmd := exec.CommandContext(ctx, "tofu", args...)
 		cmd.Dir = stackDir
 		cmd.Env = env
 		cmd.Stdout = opts.Out
-		cmd.Stderr = opts.Out
-		if err := cmd.Run(); err != nil {
+		if err := runPlanCommand(cmd, opts.Out); err != nil {
 			return nil, nil, fmt.Errorf("tofu targeted plan: %w", err)
 		}
 	} else if opts.Fast && opts.Mode != ModeReconcile {
 		// Optional 2-phase fast plan: -refresh=false -> extract targets -> refreshed targeted plan.
 		p1File := filepath.Join(planDir, "phase1.bin")
-		cmd1 := exec.CommandContext(ctx, "tofu", "plan", "-refresh=false", "-input=false", "-out="+p1File)
+		cmd1 := exec.CommandContext(ctx, "tofu", "plan", "-lock-timeout=30s", "-refresh=false", "-input=false", "-out="+p1File)
 		cmd1.Dir = stackDir
 		cmd1.Env = env
-		if err := cmd1.Run(); err == nil {
+		if err := runPlanCommand(cmd1, nil); errors.Is(err, ErrStateLock) {
+			return nil, nil, err
+		} else if err == nil {
 			if raw1, _, serr := runTofuShowJSON(ctx, stackDir, env, p1File); serr == nil {
 				if sum1, perr := ParseTofuPlanJSON(raw1); perr == nil && len(sum1.Changes) > 0 && !sum1.HasStructural {
 					for _, ch := range sum1.Changes {
@@ -308,13 +317,12 @@ func (t *TofuAdapter) Plan(ctx context.Context, st config.StackConfig, opts Plan
 					targetFile := filepath.Join(planDir, "targets.txt")
 					if werr := os.WriteFile(targetFile, []byte(strings.Join(targetAddrs, "\n")+"\n"), 0o600); werr == nil {
 						targeted = true
-						args := []string{"plan", "-input=false", "-target-file=" + targetFile, "-out=" + planFile}
+						args := []string{"plan", "-lock-timeout=30s", "-input=false", "-target-file=" + targetFile, "-out=" + planFile}
 						cmd2 := exec.CommandContext(ctx, "tofu", args...)
 						cmd2.Dir = stackDir
 						cmd2.Env = env
 						cmd2.Stdout = opts.Out
-						cmd2.Stderr = opts.Out
-						if err := cmd2.Run(); err != nil {
+						if err := runPlanCommand(cmd2, opts.Out); err != nil {
 							return nil, nil, fmt.Errorf("tofu targeted plan: %w", err)
 						}
 					}
@@ -357,7 +365,15 @@ func (t *TofuAdapter) Plan(ctx context.Context, st config.StackConfig, opts Plan
 	}
 	sum.PlanSHA256 = planSHA
 
-	return &PlanArtifact{
+	keep = true
+	full := !targeted
+	for _, pair := range env {
+		k, v, _ := strings.Cut(pair, "=")
+		if v != "" && (k == "TF_CLI_ARGS" || k == "TF_CLI_ARGS_plan" || k == "TOFU_CLI_ARGS" || k == "TOFU_CLI_ARGS_plan") {
+			full = false
+		}
+	}
+	return &PlanArtifact{Cleanup: cleanup, FullRefresh: full,
 		Path:            planFile,
 		SHA256:          planSHA,
 		EngineVersion:   ver,
@@ -368,15 +384,20 @@ func (t *TofuAdapter) Plan(ctx context.Context, st config.StackConfig, opts Plan
 
 func (t *TofuAdapter) Apply(ctx context.Context, st config.StackConfig, art *PlanArtifact, opts ApplyOptions) (*ApplyResult, error) {
 	stackDir := filepath.Join(opts.WorkDir, st.Dir)
-	cmd := exec.CommandContext(ctx, "tofu", "apply", "-input=false", "-json", art.Path)
+	cmd := exec.CommandContext(ctx, "tofu", "apply", "-lock-timeout=30s", "-input=false", "-json", art.Path)
+	// Give OpenTofu a bounded chance to persist partial state and release its lock.
+	cmd.Cancel = func() error { return cmd.Process.Signal(os.Interrupt) }
+	cmd.WaitDelay = 5 * time.Second
 	cmd.Dir = stackDir
 	cmd.Env = append(os.Environ(), mergeEnv(opts.Env)...)
 
 	var buf bytes.Buffer
+	var diag diagnostic
+	cmd.Stderr = &diag
 	if opts.Out != nil {
 		sw := &syncWriter{w: opts.Out}
 		cmd.Stdout = io.MultiWriter(&buf, sw)
-		cmd.Stderr = sw
+		cmd.Stderr = io.MultiWriter(sw, &diag)
 	} else {
 		cmd.Stdout = &buf
 	}
@@ -388,6 +409,9 @@ func (t *TofuAdapter) Apply(ctx context.Context, st config.StackConfig, art *Pla
 	runErr := cmd.Wait()
 	opts.Tracker.Set(nil)
 
+	if runErr != nil && (diag.locked() || bytes.Contains(buf.Bytes(), []byte(lockMessage))) {
+		runErr = errors.Join(ErrStateLock, runErr)
+	}
 	applied, failed := ParseTofuApplyJSON(&buf)
 	var outHash string
 	if runErr == nil {
@@ -401,4 +425,62 @@ func (t *TofuAdapter) Apply(ctx context.Context, st config.StackConfig, art *Pla
 		OutputsSHA256: outHash,
 		Err:           runErr,
 	}, runErr
+}
+
+const lockMessage = "Error acquiring the state lock"
+
+var ErrStateLock = errors.New("state lock wait timed out")
+
+type diagnostic struct{ bytes.Buffer }
+
+func (d *diagnostic) Write(p []byte) (int, error) {
+	if d.Len() < 65536 {
+		d.Buffer.Write(p[:min(len(p), 65536-d.Len())])
+	}
+	return len(p), nil
+}
+func (d *diagnostic) locked() bool { return bytes.Contains(d.Bytes(), []byte(lockMessage)) }
+func runPlanCommand(cmd *exec.Cmd, out io.Writer) error {
+	var d diagnostic
+	cmd.Stderr = &d
+	if out != nil {
+		sw := &syncWriter{w: out}
+		cmd.Stdout = sw
+		cmd.Stderr = io.MultiWriter(sw, &d)
+	}
+	err := cmd.Run()
+	if err != nil && d.locked() {
+		return errors.Join(ErrStateLock, err)
+	}
+	return err
+}
+
+func FailureReason(err error) string {
+	switch {
+	case err == nil:
+		return ""
+	case errors.Is(err, ErrPlanChanged):
+		return "plan_changed"
+	case errors.Is(err, ErrStateLock):
+		return "state_lock"
+	case errors.Is(err, context.Canceled):
+		return "cancelled"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "timeout"
+	default:
+		return "engine_error"
+	}
+}
+
+var ErrPlanChanged = errors.New("saved plan no longer matches the approved digest")
+
+func VerifySavedPlan(path, expected string) error {
+	got, err := hashFileSHA256(path)
+	if err != nil {
+		return fmt.Errorf("recheck saved plan: %w", err)
+	}
+	if got != expected {
+		return ErrPlanChanged
+	}
+	return nil
 }

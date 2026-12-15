@@ -30,6 +30,7 @@ type InputPin struct {
 
 // WIPLease tracks an unmerged/dirty apply so other machines and CI never silently revert it.
 type WIPLease struct {
+	InputDigest string    `json:"input_digest,omitempty"`
 	Holder      Actor     `json:"holder"`
 	SnapshotRef string    `json:"snapshot_ref"`
 	SnapshotSHA string    `json:"snapshot_sha"`
@@ -50,12 +51,15 @@ func (w *WIPLease) IsExpired(now time.Time) bool {
 
 // Intent records an in-flight apply before mutation begins (crash safety).
 type Intent struct {
-	RunID     string    `json:"run_id"`
-	Fence     uint64    `json:"fence"`
-	Actor     Actor     `json:"actor"`
-	Mode      string    `json:"mode"` // "patch" | "reconcile"
-	Planned   []string  `json:"planned_addrs"`
-	StartedAt time.Time `json:"started_at"`
+	InvocationID string    `json:"invocation_id,omitempty"`
+	PlanSHA256   string    `json:"plan_sha256,omitempty"`
+	BaseSHA      string    `json:"base_sha,omitempty"`
+	RunID        string    `json:"run_id"`
+	Fence        uint64    `json:"fence"`
+	Actor        Actor     `json:"actor"`
+	Mode         string    `json:"mode"` // "patch" | "reconcile"
+	Planned      []string  `json:"planned_addrs"`
+	StartedAt    time.Time `json:"started_at"`
 }
 
 // ResourceProvenance records the last known mutation of a single resource address.
@@ -69,6 +73,8 @@ type ResourceProvenance struct {
 
 // Head is the compact, CAS-updated pointer for a stack (`head.json`).
 type Head struct {
+	PendingAudit            *RunRecord                    `json:"pending_audit,omitempty"`
+	AppliedDigest           string                        `json:"applied_digest,omitempty"`
 	RepoID                  string                        `json:"repo_id"`
 	Stack                   string                        `json:"stack"`
 	Engine                  string                        `json:"engine"`
@@ -126,6 +132,12 @@ type RedactedChange struct {
 
 // RunRecord is written immutably once per run (`runs/r_<id>.json`, If-None-Match: *).
 type RunRecord struct {
+	Stacks           []StackOutcome   `json:"stacks,omitempty"`
+	InvocationID     string           `json:"invocation_id,omitempty"`
+	Outcome          string           `json:"outcome,omitempty"`
+	Reason           string           `json:"reason,omitempty"`
+	CIJob            string           `json:"ci_job,omitempty"`
+	CIPipeline       string           `json:"ci_pipeline,omitempty"`
 	RunID            string           `json:"run_id"`
 	RepoID           string           `json:"repo_id"`
 	Stack            string           `json:"stack"`
@@ -151,4 +163,14 @@ type RunRecord struct {
 	StartedAt        time.Time        `json:"started_at"`
 	FinishedAt       time.Time        `json:"finished_at"`
 	StateFingerprint string           `json:"state_fingerprint,omitempty"`
+}
+
+const InvocationLog = "_invocations"
+
+type StackOutcome struct {
+	Stack      string `json:"stack"`
+	Outcome    string `json:"outcome"`
+	Reason     string `json:"reason,omitempty"`
+	RunID      string `json:"run_id,omitempty"`
+	DurationMS int64  `json:"duration_ms,omitempty"`
 }

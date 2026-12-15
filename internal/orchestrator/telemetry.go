@@ -18,7 +18,9 @@ import (
 	"time"
 
 	"github.com/shedrachokonofua/yuba/internal/engine"
+	"github.com/shedrachokonofua/yuba/internal/execution"
 	"github.com/shedrachokonofua/yuba/internal/ledger"
+	"github.com/shedrachokonofua/yuba/internal/runner"
 )
 
 // One synchronous recorder per invocation. Only allowlisted metadata crosses
@@ -51,6 +53,7 @@ func start(ctx context.Context, name string, data fields) (context.Context, *act
 	if parent == nil {
 		a.recorder = &recorder{path: os.Getenv("YUBA_AUDIT_FILE"), endpoint: strings.TrimRight(os.Getenv("YUBA_OTLP_ENDPOINT"), "/")}
 		a.Trace = randomHex(16)
+		a.Data["yuba.version"] = runner.BuildVersion
 		for key, env := range map[string]string{"ci.job": "CI_JOB_ID", "ci.pipeline": "CI_PIPELINE_ID", "ci.user": "GITLAB_USER_LOGIN", "ci.source": "CI_PIPELINE_SOURCE"} {
 			if v := os.Getenv(env); v != "" {
 				a.Data[key] = v
@@ -82,24 +85,28 @@ func (a *activity) finish(err error) {
 		return
 	}
 	a.End = time.Now().UTC()
-	outcome := "success"
-	switch {
-	case errors.Is(err, ErrWIPExpired):
-		outcome = "expired"
-	case errors.Is(err, ErrWIPDeferred):
-		outcome = "deferred"
-	case errors.Is(err, ErrWIPBlocked):
-		outcome = "blocked"
-	case errors.Is(err, context.Canceled):
-		outcome = "canceled"
-	case errors.Is(err, context.DeadlineExceeded):
-		outcome = "timeout"
-	case err != nil:
-		outcome = "failed"
-	case a.Data["outcome"] != nil:
-		outcome = a.Data["outcome"].(string)
-	case a.Name == "stack" && a.Data["noop"] == true:
-		outcome = "noop"
+	outcome := errorOutcome(err)
+	if err == nil {
+		if v, ok := a.Data["outcome"].(string); ok {
+			outcome = v
+		} else if a.Name == "stack" && a.Data["noop"] == true {
+			outcome = "noop"
+		}
+	}
+	if err != nil {
+		if a.Data["reason"] == nil {
+			reason := failureReason(err)
+			if reason == "engine_error" {
+				switch a.Name {
+				case "plan_credentials", "apply_credentials", "remote_submit", "remote_plan", "remote_apply", "lease_acquire", "lease_wait", "guards":
+					reason = a.Name
+				}
+			}
+			a.set("reason", reason)
+		}
+		if a.Data["outcome"] == "unknown" || a.Data["outcome"] == "partial" {
+			outcome = a.Data["outcome"].(string)
+		}
 	}
 	a.Data["outcome"] = outcome
 	a.Data["duration_ms"] = a.End.Sub(a.Start).Milliseconds()
@@ -133,7 +140,7 @@ func decision(ctx context.Context, stack, result, reason string) {
 		return
 	}
 	code := "other"
-	for _, prefix := range []string{"previous targeted run", "not yet in ledger", "active WIP lease", "recovery debt", "upstream", "no converged SHA", "uncommitted changes", "already converged", "cannot diff", "changed since", "no changes since", "failed dependency", "local only"} {
+	for _, prefix := range []string{"interrupted apply", "pending audit", "previous targeted run", "not yet in ledger", "active WIP lease", "recovery debt", "upstream", "no converged SHA", "uncommitted changes", "already converged", "cannot diff", "changed since", "no changes since", "failed dependency", "local only"} {
 		if strings.HasPrefix(reason, prefix) {
 			code = strings.ReplaceAll(strings.ToLower(prefix), " ", "_")
 			break
@@ -167,7 +174,7 @@ func (r *recorder) payloads() map[string]fields {
 		name := "yuba." + e.Name
 		status := 0
 		switch e.Data["outcome"] {
-		case "failed", "expired", "timeout", "blocked":
+		case "failed", "expired", "timeout", "blocked", "partial", "unknown":
 			status = 2
 		}
 		span := fields{"name": name, "traceId": e.Trace, "spanId": e.ID, "kind": 1, "startTimeUnixNano": start, "endTimeUnixNano": end, "attributes": attributes, "status": fields{"code": status}}
@@ -229,4 +236,30 @@ func AuditAction(ctx context.Context, action, repo string, actor ledger.Actor, t
 		a.set("target_stack", target)
 	}
 	return a.finish
+}
+
+func errorOutcome(err error) string {
+	switch {
+	case errors.Is(err, ErrWIPExpired):
+		return "expired"
+	case errors.Is(err, ErrWIPDeferred):
+		return "deferred"
+	case errors.Is(err, ErrWIPBlocked):
+		return "blocked"
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "timeout"
+	case err != nil:
+		return "failed"
+	default:
+		return "success"
+	}
+}
+
+func failureReason(err error) string {
+	if errors.Is(err, ErrWIPBlocked) || errors.Is(err, ErrWIPDeferred) || errors.Is(err, ErrWIPExpired) {
+		return "wip_lease"
+	}
+	return execution.Reason(err)
 }

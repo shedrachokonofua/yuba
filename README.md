@@ -630,3 +630,13 @@ Run `yuba mcp` to expose a **strictly read-only** Model Context Protocol server 
 
 - See [SECURITY.md](SECURITY.md) for vulnerability reporting and supported versions.
 - Licensed under the [Apache License, Version 2.0](LICENSE).
+
+## Execution safety and history
+
+Local and SSH mutations pin the ledger versions of the selected stack and its dependencies. Yuba validates those versions after acquiring the lease and again before writing an apply intent. A lost lease cancels execution. Approval expiry and cancellation release the lease and remove temporary plans. OpenTofu waits up to 30 seconds for its own state lock. Yuba never force-unlocks it. Remote mutations require a runner advertising fenced execution support.
+
+A successful head update carries a pending copy of the redacted run record. The next guarded execution can finish an interrupted audit write, including an already written identical record. An unresolved apply intent blocks further mutation. Inspect the runner and the real state before explicitly repairing a ledger. A repair of an interrupted intent leaves verification due.
+
+Use `yuba runs history` for the last 20 mutating invocations and `yuba runs history <invocation-id>` for one. Invocation IDs match telemetry trace IDs. Summaries live under `_invocations/runs/` and record the client's final observation. A disconnect can leave a remote result unknown. Check `yuba runs show <run-id>` and `yuba runs list <stack>` for the authoritative result. A client that exits abruptly may leave no final summary.
+
+Use `yuba plan --changed` to inspect outstanding work. A subsequent approved `yuba apply --changed` selects again in dependency order and always plans afresh. No approvals or saved plans are replayed. Targeted debt clears after an untargeted, fully refreshed clean mainline no-op with verifiable OpenTofu inputs or an explicit full reconcile. Stack equivalence uses tracked entries in the stack directory, watch patterns and Yuba configuration. Declare shared inputs in watch patterns. External input repositories disable digest-based clearance.

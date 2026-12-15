@@ -547,6 +547,23 @@ esac
 	if err != nil || len(sel) != 0 {
 		t.Fatalf("expected --changed to skip after verified no-op convergence, got %v err=%v", sel, err)
 	}
+
+	// The initial --changed pass sees only platform. Its new outputs must
+	// bring apps into this invocation even without an apps Git diff.
+	t.Setenv("FAKE_OUTPUTS", `{"ns":{"value":"fresh-output"}}`)
+	if err := os.WriteFile(filepath.Join(workCI, "tofu/platform/a.tf"), []byte("# fresh\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	gitCmd(t, workCI, "commit", "-am", "new platform")
+	gitCmd(t, workCI, "push", "origin", "main")
+	if err := makeOrch(workCI).RunStacks(ctx, nil, Options{Mode: engine.ModePatch, Changed: true, ForceLocal: true, AutoApprove: true, Out: &bytes.Buffer{}}); err != nil {
+		t.Fatal(err)
+	}
+	upstream, _, _ := store.GetHead(ctx, "platform")
+	downstream, _, _ := store.GetHead(ctx, "apps")
+	if upstream.LiveOutputsSHA256 == "" || downstream.LastRunID == ahNoop.LastRunID || downstream.ConsumedUpstreamOutputs["platform"] != upstream.LiveOutputsSHA256 {
+		t.Fatal("downstream missed live output change")
+	}
 }
 
 func TestExplicitTargetFlagSetsTargetedDebt(t *testing.T) {

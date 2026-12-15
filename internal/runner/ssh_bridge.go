@@ -139,7 +139,7 @@ func ServeSSHBridgeWithConfig(ctx context.Context, r io.Reader, w io.Writer, cfg
 		_ = WriteFrame(w, FrameError, ErrorMsg{Code: "proto_mismatch", Message: msg})
 		return errors.New(msg)
 	}
-	if err := WriteFrame(w, FrameHello, HelloMsg{Proto: wantProto, Role: "ssh-bridge", Version: runnerVer}); err != nil {
+	if err := WriteFrame(w, FrameHello, HelloMsg{Proto: wantProto, Role: "ssh-bridge", Version: runnerVer, Fenced: true}); err != nil {
 		return err
 	}
 

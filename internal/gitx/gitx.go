@@ -3,6 +3,8 @@ package gitx
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"os/exec"
@@ -256,4 +258,62 @@ func (r *Repo) WithDetachedWorktree(ctx context.Context, rev string, fn func(wtD
 		return err
 	}
 	return fn(tmpDir)
+}
+
+// InputDigest binds mode, object id and byte-exact path for each selected
+// tracked entry. NUL framing keeps renames, whitespace and deletes unambiguous.
+func (r *Repo) InputDigest(ctx context.Context, rev string, matches func(string) bool) (string, error) {
+	if rev == "" {
+		return "", fmt.Errorf("no revision")
+	}
+	raw, err := r.run(ctx, nil, "ls-tree", "-rz", "--full-tree", rev)
+	if err != nil {
+		return "", err
+	}
+	h := sha256.New()
+	found := false
+	for _, entry := range strings.Split(raw, "\x00") {
+		if entry == "" {
+			continue
+		}
+		header, path, ok := strings.Cut(entry, "\t")
+		if !ok {
+			return "", fmt.Errorf("invalid git tree entry")
+		}
+		if matches(path) {
+			// A symlink to another input cannot prove equality of its target.
+			if strings.HasPrefix(header, "120000 ") {
+				return "", nil
+			}
+			found = true
+		} else if path != "yuba.yml" && path != "yuba.yaml" {
+			continue
+		}
+		fmt.Fprintf(h, "%s\x00", entry)
+	}
+	if !found {
+		return "", nil
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func (r *Repo) WorktreeTree(ctx context.Context, baseSHA string) (string, error) {
+	tmpDir, err := os.MkdirTemp("", "yuba-idx-*")
+	if err != nil {
+		return "", err
+	}
+	defer os.RemoveAll(tmpDir)
+
+	tmpIdx := filepath.Join(tmpDir, "index")
+	env := []string{"GIT_INDEX_FILE=" + tmpIdx}
+
+	// Seed temp index from HEAD, then stage all tracked + untracked non-ignored files.
+	if _, err := r.run(ctx, env, "read-tree", baseSHA); err != nil {
+		return "", err
+	}
+	if _, err := r.run(ctx, env, "add", "-A"); err != nil {
+		return "", err
+	}
+
+	return r.run(ctx, env, "write-tree")
 }

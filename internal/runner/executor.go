@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -14,23 +15,23 @@ import (
 	"github.com/shedrachokonofua/yuba/internal/config"
 	"github.com/shedrachokonofua/yuba/internal/creds"
 	"github.com/shedrachokonofua/yuba/internal/engine"
+	"github.com/shedrachokonofua/yuba/internal/execution"
 	"github.com/shedrachokonofua/yuba/internal/ledger"
 )
 
 // RealExecutor executes real OpenTofu / NixOS / Ansible plans & applies inside `yuba-run@<id>.service`.
 type RealExecutor struct {
-	MirrorDir  string
-	Tracker    *engine.ProcessTracker
-	planEncHCL string // ephemeral per-run TF_ENCRYPTION held strictly in RAM
-	workDir    string
-	cfg        *config.Config
-	stack      config.StackConfig
-	adapter    engine.Adapter
-	store      ledger.Store
-	lease      *ledger.Lease
-	leaseETag  string
-	hbCancel   context.CancelFunc
-	startedAt  time.Time
+	MirrorDir   string
+	Tracker     *engine.ProcessTracker
+	planEncHCL  string // ephemeral per-run TF_ENCRYPTION held strictly in RAM
+	workDir     string
+	cfg         *config.Config
+	stack       config.StackConfig
+	adapter     engine.Adapter
+	session     *execution.Session
+	noop        bool
+	cleanupPlan func()
+	startedAt   time.Time
 }
 
 func (e *RealExecutor) RunPlan(ctx context.Context, req *SubmitMsg, out io.Writer) (*engine.PlanArtifact, *engine.PlanSummary, []engine.GateViolation, error) {
@@ -89,26 +90,53 @@ func (e *RealExecutor) RunPlan(ctx context.Context, req *SubmitMsg, out io.Write
 
 	// Initialize S3 store & acquire fenced lease (with background heartbeat) for mutating runs.
 	if req.Mode != engine.ModePlan {
+		if req.Actor.Kind == "agent" {
+			return nil, nil, nil, fmt.Errorf("agents are restricted to plans")
+		}
+		if _, ok := req.Proof.Heads[req.Stack]; !ok {
+			return nil, nil, nil, fmt.Errorf("missing ledger proof; upgrade the submitting client")
+		}
+		// AWS configuration is loaded in this per-run process. Restore the
+		// environment before entering the approval wait.
 		for k, v := range credEnv {
-			_ = os.Setenv(k, v)
+			if !strings.HasPrefix(k, "AWS_") {
+				continue
+			}
+			old, exists := os.LookupEnv(k)
+			defer func() {
+				if exists {
+					_ = os.Setenv(k, old)
+				} else {
+					_ = os.Unsetenv(k)
+				}
+			}()
+			if err := os.Setenv(k, v); err != nil {
+				return nil, nil, nil, err
+			}
 		}
 		store, serr := ledger.NewS3Store(ctx, cfg.Ledger, cfg.RepoID)
 		if serr != nil {
 			return nil, nil, nil, serr
 		}
-		e.store = store
 		lease, etag, lerr := store.AcquireLease(ctx, req.Stack, req.RunID, req.Actor, cfg.Ledger.ParsedLeaseTTL())
 		if lerr != nil {
 			return nil, nil, nil, lerr
 		}
-		e.lease = lease
-		e.leaseETag = etag
-
-		hbCtx, hbCancel := context.WithCancel(context.Background())
-		e.hbCancel = hbCancel
-		go e.heartbeatLease(hbCtx, req.Stack, cfg.Ledger.ParsedLeaseTTL())
+		guard := ledger.Keep(ctx, store, lease, etag, cfg.Ledger.ParsedLeaseTTL())
+		bucket := st.StateBucket
+		if bucket == "" {
+			bucket = cfg.Ledger.Bucket
+		}
+		e.session = &execution.Session{Store: store, Guard: guard, Proof: req.Proof, Dependencies: st.DependsOn, StateBucket: bucket, StateKey: st.StateKey,
+			Record: ledger.RunRecord{RunID: req.RunID, RepoID: cfg.RepoID, Stack: req.Stack, Engine: st.Engine, Mode: string(req.Mode), Runner: "remote", Actor: req.Actor, BaseSHA: req.BaseSHA, WIP: req.WIP, StartedAt: e.startedAt}}
+		if req.WIP {
+			e.session.WIP = &ledger.WIPLease{Holder: req.Actor, SnapshotRef: req.WIPRef, SnapshotSHA: req.WIPSnapshotSHA, TreeID: req.TreeID, BaseSHA: req.BaseSHA, Since: e.startedAt, ExpiresAt: e.startedAt.Add(cfg.Git.WIP.ParsedTTL())}
+		}
+		if err := e.session.Open(); err != nil {
+			return nil, nil, nil, err
+		}
+		ctx = guard.Context
 	}
-
 	mirrorDir := ""
 	if e.MirrorDir != "" {
 		if entries, derr := os.ReadDir(e.MirrorDir); derr == nil && len(entries) > 0 {
@@ -127,10 +155,11 @@ func (e *RealExecutor) RunPlan(ctx context.Context, req *SubmitMsg, out io.Write
 		Out:       out,
 	})
 	if err != nil {
-		e.releaseLease()
+
 		return nil, nil, nil, err
 	}
 
+	e.cleanupPlan = art.Cleanup
 	allowAddrs := map[string]bool{}
 	for _, a := range req.AllowAddrs {
 		allowAddrs[a] = true
@@ -146,21 +175,27 @@ func (e *RealExecutor) RunPlan(ctx context.Context, req *SubmitMsg, out io.Write
 		AllowReplace: allowReplace,
 		ProtectGlobs: st.Gate.Protect,
 	})
-	if len(viols) > 0 || req.Mode == engine.ModePlan {
-		e.releaseLease()
+	if e.session != nil && len(viols) == 0 {
+		e.session.Planned(art, sum)
+		if sum.IsNoOp() {
+			var hash string
+			if hasher, ok := adp.(engine.OutputsHasher); ok {
+				hash, _ = hasher.HashOutputs(ctx, st, wd, credEnv)
+			}
+			if err := e.session.Finish(&engine.ApplyResult{OutputsSHA256: hash}, nil, true); err != nil {
+				return nil, nil, nil, err
+			}
+			e.noop = true
+		}
 	}
 	return art, sum, viols, nil
 }
 
 func (e *RealExecutor) RunApply(ctx context.Context, req *SubmitMsg, art *engine.PlanArtifact, applyCreds *creds.Payload, out io.Writer) (*engine.ApplyResult, error) {
-	defer func() {
-		e.planEncHCL = ""
-		e.releaseLease()
-		if e.workDir != "" {
-			_ = os.RemoveAll(e.workDir)
-		}
-	}()
-
+	if e.session == nil {
+		return nil, fmt.Errorf("no active execution lease")
+	}
+	ctx = e.session.Guard.Context
 	credEnv, cleanup, err := creds.Materialize(e.workDir, applyCreds)
 	if err != nil {
 		return nil, err
@@ -170,20 +205,9 @@ func (e *RealExecutor) RunApply(ctx context.Context, req *SubmitMsg, art *engine
 		credEnv["TF_ENCRYPTION"] = e.planEncHCL
 	}
 
-	if e.store != nil && e.lease != nil {
-		_, _, _ = ledger.WriteHeadFenced(ctx, e.store, req.Stack, e.lease.Fence, func(h *ledger.Head) error {
-			h.Engine = e.stack.Engine
-			h.Intent = &ledger.Intent{
-				RunID:     req.RunID,
-				Fence:     e.lease.Fence,
-				Actor:     req.Actor,
-				Mode:      string(req.Mode),
-				StartedAt: time.Now().UTC(),
-			}
-			return nil
-		})
+	if err := e.session.Begin(req.Approver); err != nil {
+		return nil, err
 	}
-
 	res, applyErr := e.adapter.Apply(ctx, e.stack, art, engine.ApplyOptions{
 		WorkDir: e.workDir,
 		Env:     credEnv,
@@ -191,151 +215,34 @@ func (e *RealExecutor) RunApply(ctx context.Context, req *SubmitMsg, art *engine
 		Out:     out,
 	})
 
-	finishedAt := time.Now().UTC()
-	status := "SUCCEEDED"
-	errStr := ""
-	if applyErr != nil {
-		status = "FAILED"
-		errStr = applyErr.Error()
-	}
-	if e.store != nil && e.lease != nil {
-		var newStateFP string
-		if e.stack.StateKey != "" {
-			sb := e.stack.StateBucket
-			if sb == "" {
-				sb = e.cfg.Ledger.Bucket
-			}
-			if fp, ferr := e.store.HeadObjectFingerprint(ctx, sb, e.stack.StateKey); ferr == nil {
-				newStateFP = fp
-			}
-		}
-		rec := &ledger.RunRecord{
-			RunID:         req.RunID,
-			RepoID:        e.cfg.RepoID,
-			Stack:         req.Stack,
-			Engine:        e.stack.Engine,
-			EngineVersion: art.EngineVersion,
-			Mode:          string(req.Mode),
-			Runner:        "remote",
-			Actor:         req.Actor,
-			Fence:         e.lease.Fence,
-			BaseSHA:       req.BaseSHA,
-			TreeID:        req.TreeID,
-			WIP:           req.WIP,
-			Targeted:      art.Targeted,
-			PlanSHA256:    art.SHA256,
-			Status:        status,
-			Error:         errStr,
-			StartedAt:     e.startedAt,
-			FinishedAt:    finishedAt,
-		}
-		if res != nil {
-			rec.AppliedAddrs = res.AppliedAddrs
-			rec.FailedAddrs = res.FailedAddrs
-		}
-		_ = e.store.PutRunRecord(ctx, req.Stack, rec)
-		_, _, headErr := ledger.WriteHeadFenced(ctx, e.store, req.Stack, e.lease.Fence, func(h *ledger.Head) error {
-			h.Intent = nil
-			h.Engine = e.stack.Engine
-			if art.EngineVersion != "" {
-				h.EngineVersion = art.EngineVersion
-			}
-			h.LastRunID = req.RunID
-			h.LastAttemptedSHA = req.BaseSHA
-			h.LastAppliedBy = &req.Actor
-			h.LastAppliedAt = &finishedAt
-			if newStateFP != "" {
-				h.StateFingerprint = newStateFP
-			}
-			if art.Targeted {
-				h.Targeted = true
-			} else if req.Mode == engine.ModeReconcile && applyErr == nil {
-				h.Targeted = false
-			}
-			if applyErr != nil {
-				h.RecoveryDebt = fmt.Sprintf("apply failed at %s (run %s)", req.BaseSHA[:min(8, len(req.BaseSHA))], req.RunID)
-			} else {
-				h.RecoveryDebt = ""
-				if !art.Targeted {
-					h.LastConvergedSHA = req.BaseSHA
-					h.LastAppliedSHA = req.BaseSHA
-				} else if h.LastAppliedSHA == "" {
-					h.LastAppliedSHA = req.BaseSHA
-				}
-				if res != nil && res.OutputsSHA256 != "" {
-					h.LiveOutputsSHA256 = res.OutputsSHA256
-				}
-				if !req.WIP {
-					if !art.Targeted {
-						h.LastMainlineSHA = req.BaseSHA
-						if res != nil && res.OutputsSHA256 != "" {
-							h.MainlineOutputsSHA256 = res.OutputsSHA256
-						}
-					}
-					if h.WIP != nil && ((h.WIP.Holder.Host == req.Actor.Host && h.WIP.Holder.Worktree == req.Actor.Worktree) || req.Mode == engine.ModeReconcile) {
-						h.WIP = nil
-					}
-				} else {
-					wipRef := req.WIPRef
-					if wipRef == "" {
-						wipRef = e.cfg.Git.WIP.RefPrefix + req.Stack + "/" + req.RunID
-					}
-					h.WIP = &ledger.WIPLease{
-						Holder:      req.Actor,
-						SnapshotRef: wipRef,
-						SnapshotSHA: req.WIPSnapshotSHA,
-						TreeID:      req.TreeID,
-						BaseSHA:     req.BaseSHA,
-						Touched:     rec.AppliedAddrs,
-						Since:       finishedAt,
-						ExpiresAt:   finishedAt.Add(e.cfg.Git.WIP.ParsedTTL()),
-					}
-				}
-			}
-			for _, addr := range rec.AppliedAddrs {
-				h.Resources[addr] = ledger.ResourceProvenance{
-					LastSHA:   req.BaseSHA,
-					RunID:     req.RunID,
-					Action:    string(req.Mode),
-					Actor:     req.Actor,
-					AppliedAt: finishedAt,
-				}
-			}
-			return nil
-		})
-		if applyErr == nil && headErr != nil {
-			return res, fmt.Errorf("finalize ledger head: %w", headErr)
-		}
-	}
-	return res, applyErr
+	return res, e.session.Finish(res, applyErr, false)
 }
 
-func (e *RealExecutor) heartbeatLease(ctx context.Context, stack string, ttl time.Duration) {
-	interval := ttl / 3
-	if interval < 10*time.Second {
-		interval = 10 * time.Second
+func (e *RealExecutor) LeaseDone() <-chan struct{} {
+	if e.session == nil {
+		return nil
 	}
-	t := time.NewTicker(interval)
-	defer t.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-t.C:
-			if newETag, err := e.store.RenewLease(ctx, stack, e.lease, e.leaseETag, ttl); err == nil {
-				e.leaseETag = newETag
-			}
-		}
-	}
+	return e.session.Guard.Context.Done()
 }
 
-func (e *RealExecutor) releaseLease() {
-	if e.hbCancel != nil {
-		e.hbCancel()
+func (e *RealExecutor) Noop() bool { return e.noop }
+
+func (e *RealExecutor) Close() error {
+	if e.cleanupPlan != nil {
+		e.cleanupPlan()
+		e.cleanupPlan = nil
 	}
-	if e.store != nil && e.lease != nil {
-		_ = e.store.ReleaseLease(context.Background(), e.lease.Stack, e.lease.Fence)
+	e.planEncHCL = ""
+	var err error
+	if e.session != nil {
+		err = e.session.Guard.Close()
+		e.session = nil
 	}
+	if e.workDir != "" {
+		err = errors.Join(err, os.RemoveAll(e.workDir))
+		e.workDir = ""
+	}
+	return err
 }
 
 func untarSafe(raw []byte, dst string) error {

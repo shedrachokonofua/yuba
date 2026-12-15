@@ -132,6 +132,9 @@ func (m *MemoryStore) RenewLease(_ context.Context, stack string, lease *Lease, 
 	if !ok || cur.etag != etag {
 		return "", ErrCASConflict
 	}
+	if !time.Now().Before(lease.ExpiresAt) {
+		return "", ErrStaleFence
+	}
 	lease.ExpiresAt = time.Now().UTC().Add(ttl)
 	b, _ := json.Marshal(lease)
 	newETag := m.nextETag()
@@ -204,3 +207,15 @@ func (m *MemoryStore) HeadObjectFingerprint(_ context.Context, bucket, key strin
 }
 
 func (m *MemoryStore) ProbeCAS(_ context.Context) error { return nil }
+
+func (m *MemoryStore) GetRunRecord(_ context.Context, stack, id string) (*RunRecord, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	b, ok := m.runs[stack][id]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	var rec RunRecord
+	err := json.Unmarshal(b, &rec)
+	return &rec, err
+}

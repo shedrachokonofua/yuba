@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -293,6 +294,9 @@ stacks:
 					return err
 				}
 				mainlineSHA, _ := repo.MainlineSHA(cmd.Context(), cfg.Git.Remote, cfg.Git.Mainline)
+				headSHA, _ := repo.HeadSHA(cmd.Context())
+				checker := &orchestrator.Orchestrator{Cfg: cfg, Repo: repo, Store: store}
+				landed := map[string]bool{}
 				heads := map[string]*ledger.Head{}
 				for _, name := range cfg.StackNames() {
 					head, _, herr := store.GetHead(cmd.Context(), name)
@@ -301,6 +305,7 @@ stacks:
 					} else if herr != nil {
 						return herr
 					}
+					landed[name] = checker.WIPResolvedOnMainline(cmd.Context(), name, head.WIP, mainlineSHA, headSHA)
 					heads[name] = head
 				}
 
@@ -314,6 +319,8 @@ stacks:
 					var activeLease *ledger.Lease
 					if l, _, lerr := store.GetLease(cmd.Context(), name); lerr == nil && now.Before(l.ExpiresAt) {
 						activeLease = l
+					} else if lerr != nil && !errors.Is(lerr, ledger.ErrNotFound) {
+						return fmt.Errorf("read %s lease: %w", name, lerr)
 					}
 					var liveFP string
 					if activeLease == nil && st.StateKey != "" && head.StateFingerprint != "" {
@@ -334,12 +341,16 @@ stacks:
 					var deferredBy string
 					for _, dep := range st.DependsOn {
 						dh := heads[dep]
-						if dh != nil && dh.WIP != nil && dh.OutputsDivergedFromMainline() {
+						if dh != nil && dh.WIP != nil && !landed[dep] && dh.OutputsDivergedFromMainline() {
 							deferredBy = dep
 							break
 						}
 					}
 					appliedStr, leaseStr, statusStr, whyNote := formatStatusRow(name, head, activeLease, liveFP, appliedMerged, deferredBy, now)
+					if landed[name] && head.Intent == nil && head.PendingAudit == nil && head.RecoveryDebt == "" && (liveFP == "" || liveFP == head.StateFingerprint) {
+						statusStr = "WIP landed · awaiting convergence"
+						whyNote = fmt.Sprintf("• %s: snapshot inputs match mainline and HEAD. A clean full run can clear the lease.", name)
+					}
 					fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n",
 						name, st.Engine, short(head.LastMainlineSHA), appliedStr, leaseStr, statusStr)
 					if why && whyNote != "" {
@@ -471,10 +482,10 @@ stacks:
 				return err
 			}
 			tw := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 2, 2, ' ', 0)
-			fmt.Fprintln(tw, "RUN\tMODE\tSTATUS\tSHA\tACTOR\tFINISHED")
+			fmt.Fprintln(tw, "RUN\tMODE\tSTATUS\tSHA\tACTOR\tFINISHED\tOUTCOME\tREASON\tINVOCATION\tJOB")
 			for _, r := range recs {
-				fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s/%s\t%s\n",
-					r.RunID, r.Mode, r.Status, short(r.BaseSHA), r.Actor.Host, r.Actor.Worktree, r.FinishedAt.Format(time.RFC3339))
+				fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s/%s\t%s\t%s\t%s\t%s\t%s\n",
+					r.RunID, r.Mode, r.Status, short(r.BaseSHA), r.Actor.Host, r.Actor.Worktree, r.FinishedAt.Format(time.RFC3339), r.Outcome, r.Reason, r.InvocationID, r.CIJob)
 			}
 			return tw.Flush()
 		},
@@ -581,8 +592,12 @@ stacks:
 				if err != nil {
 					return err
 				}
-				audit := orchestrator.AuditAction(cmd.Context(), "runs.approve", cfg.RepoID, orchestrator.CurrentActor(repo), args[0])
+				actor := orchestrator.CurrentActor(repo)
+				audit := orchestrator.AuditAction(cmd.Context(), "runs.approve", cfg.RepoID, actor, args[0])
 				defer func() { audit(result) }()
+				if actor.Kind == "agent" {
+					return errors.New("agents cannot approve runs")
+				}
 				rc, ok := cfg.Runners[cfg.Defaults.Runner]
 				if !ok {
 					return fmt.Errorf("no default remote runner configured")
@@ -613,6 +628,39 @@ stacks:
 		_ = appCmd.MarkFlagRequired("stack")
 		runsCmd.AddCommand(appCmd)
 	}
+	runsCmd.AddCommand(&cobra.Command{
+		Use: "history [invocation-id]", Short: "Show cross-stack outcomes for recent mutating invocations", Args: cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			_, store, _, err := loadAll(cmd.Context())
+			if err != nil {
+				return err
+			}
+			var records []ledger.RunRecord
+			if len(args) == 1 {
+				id, err := hex.DecodeString(args[0])
+				if err != nil || len(id) != 16 {
+					return errors.New("expected a 32-digit hexadecimal invocation ID")
+				}
+				r, err := store.GetRunRecord(cmd.Context(), ledger.InvocationLog, hex.EncodeToString(id))
+				if err != nil {
+					return err
+				}
+				records = []ledger.RunRecord{*r}
+			} else {
+				records, err = store.ListRuns(cmd.Context(), ledger.InvocationLog, 20)
+				if err != nil {
+					return err
+				}
+			}
+			tw := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 2, 2, ' ', 0)
+			for _, r := range records {
+				fmt.Fprintf(tw, "%s\t%s\t%s\t%s\tjob %s\t%s\n", r.InvocationID, r.Mode, r.Outcome, short(r.BaseSHA), r.CIJob, r.FinishedAt.Format(time.RFC3339))
+				for _, st := range r.Stacks {
+					fmt.Fprintf(tw, "  %s\t%s\t%s\t%s\t%dms\n", st.Stack, st.Outcome, st.Reason, st.RunID, st.DurationMS)
+				}
+			}
+			return tw.Flush()
+		}})
 	root.AddCommand(runsCmd)
 
 	// yuba ledger repair <stack>
@@ -641,6 +689,13 @@ stacks:
 				liveFP, _ = store.HeadObjectFingerprint(cmd.Context(), sb, st.StateKey)
 			}
 			_, _, err = ledger.WriteHeadFenced(cmd.Context(), store, args[0], 0, func(h *ledger.Head) error {
+				if h.PendingAudit != nil {
+					return fmt.Errorf("pending audit for %s must be persisted first", h.PendingAudit.RunID)
+				}
+				if h.Intent != nil {
+					h.RecoveryDebt = fmt.Sprintf("interrupted run %s requires verification", h.Intent.RunID)
+				}
+				h.AppliedDigest = ""
 				h.LastMainlineSHA = sha
 				h.LastAppliedSHA = sha
 				if liveFP != "" {
@@ -735,7 +790,13 @@ func formatStatusRow(
 		statusStr = "DRIFT ⚠ (state moved outside yuba)"
 		whyNote = fmt.Sprintf("• %s: remote state changed outside yuba; review and run `yuba ledger repair %s`", stackName, stackName)
 	}
-	if head.RecoveryDebt != "" {
+	if head.Intent != nil {
+		statusStr = "apply intent " + head.Intent.RunID
+		whyNote = fmt.Sprintf("• %s: check lease, runner and state for %s before any explicit ledger repair", stackName, head.Intent.RunID)
+	} else if head.PendingAudit != nil {
+		statusStr = "pending audit " + head.PendingAudit.RunID
+		whyNote = fmt.Sprintf("• %s: next guarded run retries the receipt for %s", stackName, head.PendingAudit.RunID)
+	} else if head.RecoveryDebt != "" {
 		statusStr = fmt.Sprintf("FAILED (%s)", head.RecoveryDebt)
 		whyNote = fmt.Sprintf("• %s: %s — fix and re-run `yuba apply %s`", stackName, head.RecoveryDebt, stackName)
 	} else if head.WIP != nil {
@@ -759,8 +820,8 @@ func formatStatusRow(
 		statusStr = fmt.Sprintf("deferred by %s (outputs diverged)", deferredBy)
 		whyNote = fmt.Sprintf("• %s: upstream %s has WIP with divergent outputs; resolve %s first", stackName, deferredBy, deferredBy)
 	} else if head.Targeted && statusStr == "converged" {
-		statusStr = "targeted (run reconcile)"
-		whyNote = fmt.Sprintf("• %s: last apply was targeted; run `yuba reconcile %s` for full parity", stackName, stackName)
+		statusStr = "targeted (verification due)"
+		whyNote = fmt.Sprintf("• %s: verify with a full clean `yuba apply %s` no-op or explicitly reconcile", stackName, stackName)
 	}
 	return appliedStr, leaseStr, statusStr, whyNote
 }

@@ -22,6 +22,8 @@ const (
 // PlanArtifact is an engine-specific handle bound to the exact reviewed preview
 // (saved plan.bin for tofu, built store path for nixos, playbook preview for ansible).
 type PlanArtifact struct {
+	FullRefresh     bool   // full, refreshed plan with no opaque CLI overrides
+	Cleanup         func() `json:"-"`
 	Path            string
 	SHA256          string
 	EngineVersion   string
@@ -50,7 +52,7 @@ func (s *PlanSummary) IsNoOp() bool {
 	if s == nil {
 		return true
 	}
-	return len(s.Changes) == 0 && !s.HasOutputChanges && !s.HasStructural
+	return s.Add == 0 && s.Change == 0 && s.Destroy == 0 && s.Replace == 0 && s.Forget == 0 && len(s.Changes) == 0 && !s.HasOutputChanges && !s.HasStructural
 }
 
 type PlanOptions struct {

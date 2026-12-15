@@ -15,6 +15,7 @@ import (
 
 	"github.com/shedrachokonofua/yuba/internal/creds"
 	"github.com/shedrachokonofua/yuba/internal/engine"
+	"github.com/shedrachokonofua/yuba/internal/execution"
 	"github.com/shedrachokonofua/yuba/internal/ledger"
 )
 
@@ -39,6 +40,8 @@ type Supervisor struct {
 	summary    *engine.PlanSummary
 	violations []engine.GateViolation
 	approvedBy *ledger.Actor
+	reason     string
+	partial    bool
 	errMsg     string
 	startedAt  time.Time
 	updatedAt  time.Time
@@ -222,6 +225,9 @@ func (s *Supervisor) tryApprove(msg ApproveMsg) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	if msg.Actor.Kind == "agent" {
+		return errors.New("agents cannot approve runs")
+	}
 	if s.state == StateApplying || s.state == StateSucceeded {
 		who := "unknown"
 		if s.approvedBy != nil {
@@ -235,7 +241,10 @@ func (s *Supervisor) tryApprove(msg ApproveMsg) error {
 	if s.state != StateAwaiting {
 		return fmt.Errorf("cannot approve run in state %s", s.state)
 	}
-	if s.artifact == nil || msg.PlanSHA256 != s.artifact.SHA256 {
+	if s.artifact == nil {
+		return errors.New("no plan artifact")
+	}
+	if msg.PlanSHA256 != s.artifact.SHA256 {
 		return fmt.Errorf("plan hash mismatch (TOCTOU guard): expected %s", s.artifact.SHA256)
 	}
 	s.state = StateApplying
@@ -253,6 +262,18 @@ func (s *Supervisor) tryApprove(msg ApproveMsg) error {
 
 func (s *Supervisor) runLifecycle(ctx context.Context, req *SubmitMsg) {
 	defer close(s.doneCh)
+	if closer, ok := s.Executor.(io.Closer); ok {
+		defer func() {
+			if err := closer.Close(); err != nil {
+				s.mu.Lock()
+				s.errMsg += fmt.Sprintf(" cleanup: %v", err)
+				if s.state == StateSucceeded {
+					s.state = StateFailed
+				}
+				s.mu.Unlock()
+			}
+		}()
+	}
 
 	logFile, err := os.OpenFile(s.LogPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o640)
 	if err != nil {
@@ -278,9 +299,19 @@ func (s *Supervisor) runLifecycle(ctx context.Context, req *SubmitMsg) {
 	s.artifact = art
 	s.summary = sum
 	s.violations = viols
-	if len(viols) > 0 || req.Mode == engine.ModePlan {
+	var lost <-chan struct{}
+	noop := false
+	if live, ok := s.Executor.(interface {
+		LeaseDone() <-chan struct{}
+		Noop() bool
+	}); ok {
+		lost = live.LeaseDone()
+		noop = live.Noop()
+	}
+	if len(viols) > 0 || req.Mode == engine.ModePlan || noop {
 		if len(viols) > 0 {
 			s.state = StateFailed
+			s.reason = "plan_gate"
 			s.errMsg = fmt.Sprintf("gate blocked %d change(s)", len(viols))
 		} else {
 			s.state = StateSucceeded
@@ -302,11 +333,22 @@ func (s *Supervisor) runLifecycle(ctx context.Context, req *SubmitMsg) {
 
 	var approval ApproveMsg
 	select {
+	case <-lost:
+		s.fail(ledger.ErrLeaseLost)
+		return
 	case approval = <-s.approveCh:
+
 	case <-timer.C:
 		s.mu.Lock()
+		if s.state == StateApplying {
+			// Approval won the mutex immediately before the timeout fired.
+			s.mu.Unlock()
+			approval = <-s.approveCh
+			break
+		}
 		if s.state == StateAwaiting {
 			s.state = StateExpired
+			s.reason = "approval_expired"
 			s.errMsg = "approval TTL expired"
 			s.updatedAt = time.Now().UTC()
 		}
@@ -327,14 +369,17 @@ func (s *Supervisor) runLifecycle(ctx context.Context, req *SubmitMsg) {
 		return
 	}
 
+	req.Approver = approval.Actor
 	// Phase 2: APPLY using freshly minted ApplyCreds received in ApproveMsg.
-	_, applyErr := s.Executor.RunApply(runCtx, req, art, approval.ApplyCreds, logFile)
+	res, applyErr := s.Executor.RunApply(runCtx, req, art, approval.ApplyCreds, logFile)
 	// Immediately scrub APPLY credentials after child process exits.
 	approval.ApplyCreds = nil
 
 	s.mu.Lock()
 	if applyErr != nil {
 		s.state = StateFailed
+		s.reason = execution.Reason(applyErr)
+		s.partial = res != nil && len(res.AppliedAddrs) > 0
 		s.errMsg = applyErr.Error()
 	} else {
 		s.state = StateSucceeded
@@ -346,6 +391,7 @@ func (s *Supervisor) runLifecycle(ctx context.Context, req *SubmitMsg) {
 func (s *Supervisor) fail(err error) {
 	s.mu.Lock()
 	s.state = StateFailed
+	s.reason = execution.Reason(err)
 	s.errMsg = err.Error()
 	s.updatedAt = time.Now().UTC()
 	s.mu.Unlock()
@@ -354,7 +400,7 @@ func (s *Supervisor) fail(err error) {
 func (s *Supervisor) snapshotStatus() StatusMsg {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	msg := StatusMsg{
+	msg := StatusMsg{Reason: s.reason, Partial: s.partial,
 		RunID:      s.RunID,
 		State:      s.state,
 		ApprovedBy: s.approvedBy,
@@ -424,6 +470,12 @@ func (s *Supervisor) streamLog(ctx context.Context, conn net.Conn, offset int64)
 		}
 
 		if st.State.IsTerminal() {
+			select {
+			case <-s.doneCh:
+			case <-ctx.Done():
+				return
+			}
+			st = s.snapshotStatus()
 			st.LogOffset = pos
 			_ = WriteFrame(conn, FrameOutput, OutputMsg{RunID: s.RunID, Offset: pos, EOF: true})
 			_ = WriteFrame(conn, FrameStatus, st)

@@ -17,6 +17,7 @@ import (
 	"github.com/shedrachokonofua/yuba/internal/config"
 	"github.com/shedrachokonofua/yuba/internal/creds"
 	"github.com/shedrachokonofua/yuba/internal/engine"
+	"github.com/shedrachokonofua/yuba/internal/execution"
 	"github.com/shedrachokonofua/yuba/internal/gitx"
 	"github.com/shedrachokonofua/yuba/internal/ledger"
 	"github.com/shedrachokonofua/yuba/internal/runner"
@@ -35,6 +36,7 @@ var ErrWIPDeferred = errors.New("deferred due to active WIP")
 var ErrWIPExpired = errors.New("WIP lease expired")
 
 type Options struct {
+	proof       execution.Proof
 	Mode        engine.Mode
 	Fast        bool
 	Targets     []string
@@ -68,7 +70,7 @@ func (o *Orchestrator) pollInterval() time.Duration {
 }
 
 func NewRunID() string {
-	var b [4]byte
+	var b [16]byte
 	_, _ = rand.Read(b[:])
 	return "r_" + hex.EncodeToString(b[:])
 }
@@ -101,12 +103,17 @@ func (o *Orchestrator) RunStacks(ctx context.Context, stackArgs []string, opts O
 	actor := CurrentActor(o.Repo)
 	sha, _ := o.Repo.HeadSHA(ctx)
 	ctx, inv := start(ctx, "invocation", fields{"repo": o.Cfg.RepoID, "mode": string(opts.Mode), "actor_kind": actor.Kind, "actor": actor.User, "host": actor.Host, "sha": sha, "changed": opts.Changed, "fast": opts.Fast, "target_count": len(opts.Targets), "allow_count": len(opts.AllowAddrs), "ack_count": len(opts.AckRevert), "take": opts.TakeWIP, "ignore_ttl": opts.IgnoreTTL, "auto_approve": opts.AutoApprove})
-	defer func() { inv.finish(result) }()
+	var targets []string
+	defer func() {
+		if opts.Mode != engine.ModePlan && actor.Kind != "agent" {
+			result = o.recordInvocation(ctx, inv, targets, actor, opts, result)
+		}
+		inv.finish(result)
+	}()
 	if opts.Out == nil {
 		opts.Out = os.Stdout
 	}
 	cwd, _ := os.Getwd()
-	var targets []string
 	var err error
 	if opts.Changed {
 		targets, err = o.SelectChangedStacks(ctx, stackArgs, opts.SkipLocal, opts.Out)
@@ -141,8 +148,49 @@ func (o *Orchestrator) RunStacks(ctx context.Context, stackArgs []string, opts O
 	failedStacks := map[string]error{}
 	var firstHardErr error
 
-	for _, stName := range targets {
+	order := targets
+	selected := toSet(targets)
+	// Selection is a snapshot. Revisit skipped descendants after the actual
+	// upstream outcomes, keeping --skip-local and explicit stack scope intact.
+	if opts.Changed && opts.Mode != engine.ModePlan {
+		candidates := stackArgs
+		if len(candidates) == 0 {
+			candidates = o.Cfg.StackNames()
+		}
+		order, err = o.Cfg.ResolveOrder(candidates)
+		if err != nil {
+			return err
+		}
+	}
+	for _, stName := range order {
 		st := o.Cfg.Stacks[stName]
+		if !selected[stName] {
+			if opts.SkipLocal && st.Run == "local" {
+				continue
+			}
+			revisit := false
+			for _, dep := range st.DependsOn {
+				if selected[dep] {
+					revisit = true
+					break
+				}
+			}
+			if !revisit {
+				continue
+			}
+			needs, reason, err := o.stackNeedsRun(ctx, stName, sha, false, nil)
+			if err != nil {
+				return err
+			}
+			if !needs {
+				continue
+			}
+			selected[stName] = true
+			targets = append(targets, stName)
+			inv.set("selected_count", len(targets))
+			decision(ctx, stName, "selected", reason)
+			fmt.Fprintf(opts.Out, "stack %s: selected after upstream run (%s)\n", stName, reason)
+		}
 		var failedDep string
 		for _, dep := range st.DependsOn {
 			if _, failed := failedStacks[dep]; failed {
@@ -158,6 +206,9 @@ func (o *Orchestrator) RunStacks(ctx context.Context, stackArgs []string, opts O
 			continue
 		}
 
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if err := o.runOneStack(ctx, stName, opts); err != nil {
 			if opts.DeferWIP && errors.Is(err, ErrWIPDeferred) && !errors.Is(err, ErrWIPExpired) {
 				fmt.Fprintf(opts.Out, "⚠ stack %s: deferred (--defer-wip): %v\n", stName, err)
@@ -250,6 +301,12 @@ func (o *Orchestrator) stackNeedsRun(ctx context.Context, name, headSHA string, 
 	if herr != nil {
 		return false, "", fmt.Errorf("read ledger head for %s: %w", name, herr)
 	}
+	if head.Intent != nil {
+		return true, "interrupted apply", nil
+	}
+	if head.PendingAudit != nil {
+		return true, "pending audit", nil
+	}
 	if head.RecoveryDebt != "" {
 		return true, fmt.Sprintf("recovery debt: %s", head.RecoveryDebt), nil
 	}
@@ -260,15 +317,23 @@ func (o *Orchestrator) stackNeedsRun(ctx context.Context, name, headSHA string, 
 		return true, "previous targeted run", nil
 	}
 	// Downstream invalidation: if any upstream dependency's live outputs changed since we last converged, re-select.
-	if st, ok := o.Cfg.Stacks[name]; ok && len(head.ConsumedUpstreamOutputs) > 0 {
-		for _, dep := range st.DependsOn {
-			consumed := head.ConsumedUpstreamOutputs[dep]
-			if consumed == "" {
-				continue
+	for _, dep := range o.Cfg.Stacks[name].DependsOn {
+		consumed := head.ConsumedUpstreamOutputs[dep]
+		depHead, _, derr := o.Store.GetHead(ctx, dep)
+		if errors.Is(derr, ledger.ErrNotFound) {
+			if consumed != "" {
+				return true, fmt.Sprintf("upstream %s missing", dep), nil
 			}
-			if depHead, _, derr := o.Store.GetHead(ctx, dep); derr == nil && depHead.LiveOutputsSHA256 != "" && depHead.LiveOutputsSHA256 != consumed {
-				return true, fmt.Sprintf("upstream %s outputs changed (%s -> %s)", dep, shortSHA(consumed), shortSHA(depHead.LiveOutputsSHA256)), nil
-			}
+			continue
+		}
+		if derr != nil {
+			return false, "", fmt.Errorf("read upstream %s: %w", dep, derr)
+		}
+		if depHead.Intent != nil || depHead.RecoveryDebt != "" {
+			return true, fmt.Sprintf("upstream %s requires recovery", dep), nil
+		}
+		if depHead.LiveOutputsSHA256 != consumed {
+			return true, fmt.Sprintf("upstream %s outputs changed (%s -> %s)", dep, shortSHA(consumed), shortSHA(depHead.LiveOutputsSHA256)), nil
 		}
 	}
 	baseSHA := head.ConvergedSHA()
@@ -342,7 +407,18 @@ func (o *Orchestrator) waitForLeaseClear(ctx context.Context, stackName string, 
 
 func (o *Orchestrator) runOneStack(ctx context.Context, stackName string, opts Options) (result error) {
 	ctx, span := start(ctx, "stack", fields{"stack": stackName})
-	defer func() { span.finish(result) }()
+	defer func() {
+		if result != nil && span.Data["reason"] == nil {
+			for i := len(span.records) - 1; i >= 0; i-- {
+				p := span.records[i]
+				if p.Parent == span.ID && p.Data["outcome"] == "failed" {
+					span.set("failed_phase", p.Name)
+					break
+				}
+			}
+		}
+		span.finish(result)
+	}()
 	st := o.Cfg.Stacks[stackName]
 	actor := CurrentActor(o.Repo)
 
@@ -422,6 +498,31 @@ func (o *Orchestrator) runOneStack(ctx context.Context, stackName string, opts O
 		}
 	}
 
+	if opts.Mode != engine.ModePlan {
+		opts.proof, err = execution.Capture(ctx, o.Store, stackName, st.DependsOn)
+		if err != nil {
+			return err
+		}
+		opts.proof.Inputs = inputPins
+		opts.proof.InvocationID = span.Trace
+		opts.proof.CIJob = os.Getenv("CI_JOB_ID")
+		opts.proof.CIPipeline = os.Getenv("CI_PIPELINE_ID")
+		for _, v := range opts.AllowAddrs {
+			opts.proof.Bypasses = append(opts.proof.Bypasses, "allow:"+v)
+		}
+		for _, v := range opts.AckRevert {
+			opts.proof.Bypasses = append(opts.proof.Bypasses, "ack-revert:"+v)
+		}
+		if opts.TakeWIP {
+			opts.proof.Bypasses = append(opts.proof.Bypasses, "take")
+		}
+		if opts.IgnoreTTL {
+			opts.proof.Bypasses = append(opts.proof.Bypasses, "ignore-ttl")
+		}
+		if opts.ForceLocal {
+			opts.proof.Bypasses = append(opts.proof.Bypasses, "local")
+		}
+	}
 	// Read ledger head & enforce ancestry + WIP + upstream output-divergence guards.
 	head, _, err := o.Store.GetHead(ctx, stackName)
 	if errors.Is(err, ledger.ErrNotFound) {
@@ -450,6 +551,7 @@ func (o *Orchestrator) runOneStack(ctx context.Context, stackName string, opts O
 	span.set("previous_targeted", head.Targeted)
 	endGuard := phase(ctx, "guards")
 	wipAutoCleared, err := o.validateStackGuards(ctx, stackName, st, head, headSHA, mainlineSHA, actor, opts)
+	opts.proof.WIPResolved = wipAutoCleared
 	endGuard(err)
 	if err != nil {
 		return err
@@ -492,6 +594,13 @@ func (o *Orchestrator) runOneStack(ctx context.Context, stackName string, opts O
 				return fmt.Errorf("push WIP snapshot %s: %w", wipRef, err)
 			}
 		}
+		if opts.Mode != engine.ModePlan {
+			rev := headSHA
+			if snap != nil {
+				rev = snap.CommitSHA
+			}
+			opts.proof.InputDigest = o.digest(ctx, stackName, rev)
+		}
 		return o.runRemote(ctx, stackName, st, *runnerCfg, runID, actor, headSHA, snap, isWIP, wipRef, opts)
 	}
 
@@ -501,21 +610,59 @@ func (o *Orchestrator) runOneStack(ctx context.Context, stackName string, opts O
 	}
 
 	// Local execution path (snapshot published under lease after re-validating guards).
-	return o.runLocal(ctx, stackName, st, runID, actor, headSHA, mainlineSHA, dirty, dirtyFiles, isWIP, wipAutoCleared, wipRef, inputPins, opts)
+	return o.runLocal(ctx, stackName, st, runID, actor, headSHA, mainlineSHA, dirty, dirtyFiles, isWIP, wipRef, opts)
 }
 
-func (o *Orchestrator) wipResolvedOnMainline(ctx context.Context, wip *ledger.WIPLease, mainlineSHA string) bool {
-	if wip == nil || mainlineSHA == "" {
+// External repositories require their own proof. Fall back to ancestry
+// whenever they exist or the Git snapshot is unavailable.
+func (o *Orchestrator) digest(ctx context.Context, stack, rev string) string {
+	st := o.Cfg.Stacks[stack]
+	if len(st.Inputs) > 0 || st.Engine != "tofu" || st.Dir == "" {
+		return ""
+	}
+	dir := strings.Trim(filepath.ToSlash(filepath.Clean(st.Dir)), "/")
+	hash, err := o.Repo.InputDigest(ctx, rev, func(path string) bool {
+		return o.Cfg.StackMatchesFile(stack, path) || dir == "." || strings.HasPrefix(path, dir+"/")
+	})
+	if err != nil {
+		return ""
+	}
+	return hash
+}
+
+func (o *Orchestrator) equivalent(ctx context.Context, name, digest, main, head string) bool {
+	if digest == "" || main == "" || head == "" {
 		return false
 	}
-	if mTree, terr := o.Repo.TreeID(ctx, mainlineSHA); terr == nil && mTree == wip.TreeID {
+	return o.digest(ctx, name, main) == digest && (head == main || o.digest(ctx, name, head) == digest)
+}
+
+// WIPResolvedOnMainline reports whether the recorded snapshot landed on both revisions.
+func (o *Orchestrator) WIPResolvedOnMainline(ctx context.Context, stack string, wip *ledger.WIPLease, main, head string) bool {
+	if wip == nil || main == "" || len(o.Cfg.Stacks[stack].Inputs) > 0 {
+		return false
+	}
+	if wip.InputDigest != "" {
+		return o.equivalent(ctx, stack, wip.InputDigest, main, head)
+	}
+	// Legacy leases may have only a tree ID. Never infer landing from a
+	// matching message, patch-id, or the ancestry of a dirty snapshot's base.
+	if wip.TreeID == "" {
+		return false
+	}
+	if mainTree, err := o.Repo.TreeID(ctx, main); err == nil && mainTree == wip.TreeID {
+		headTree, err := o.Repo.TreeID(ctx, head)
+		return err == nil && headTree == mainTree
+	}
+	// Older leases still have a Git tree object when the snapshot is available.
+	if d := o.digest(ctx, stack, wip.TreeID); d != "" && o.equivalent(ctx, stack, d, main, head) {
 		return true
 	}
 	if wip.BaseSHA != "" {
-		if ok, aerr := o.Repo.IsAncestor(ctx, wip.BaseSHA, mainlineSHA); aerr == nil && ok {
-			if bTree, berr := o.Repo.TreeID(ctx, wip.BaseSHA); berr == nil && bTree == wip.TreeID {
-				return true
-			}
+		if tree, e := o.Repo.TreeID(ctx, wip.BaseSHA); e == nil && tree == wip.TreeID {
+			a, _ := o.Repo.IsAncestor(ctx, wip.BaseSHA, main)
+			b, _ := o.Repo.IsAncestor(ctx, wip.BaseSHA, head)
+			return a && b
 		}
 	}
 	return false
@@ -531,7 +678,7 @@ func (o *Orchestrator) validateStackGuards(
 	opts Options,
 ) (bool, error) {
 	wipAutoCleared := false
-	if o.wipResolvedOnMainline(ctx, head.WIP, mainlineSHA) {
+	if o.WIPResolvedOnMainline(ctx, stackName, head.WIP, mainlineSHA, headSHA) {
 		head.WIP = nil
 		wipAutoCleared = true
 	}
@@ -571,7 +718,7 @@ func (o *Orchestrator) validateStackGuards(
 		sameOwner := head.LastAppliedBy != nil && sameWorktree(*head.LastAppliedBy, actor)
 		if !sameOwner {
 			ok, aerr := o.Repo.IsAncestor(ctx, head.LastAppliedSHA, headSHA)
-			if aerr != nil || !ok {
+			if (aerr != nil || !ok) && !wipAutoCleared && !o.equivalent(ctx, stackName, head.AppliedDigest, mainlineSHA, headSHA) {
 				current(ctx).set("reason", "unmerged_commit")
 				owner := "another worktree"
 				if head.LastAppliedBy != nil {
@@ -586,16 +733,26 @@ func (o *Orchestrator) validateStackGuards(
 	if !opts.TakeWIP {
 		for _, dep := range st.DependsOn {
 			depHead, _, derr := o.Store.GetHead(ctx, dep)
-			if derr != nil {
+			if errors.Is(derr, ledger.ErrNotFound) {
 				continue
 			}
-			depWIPActive := depHead.WIP != nil && !sameWorktree(depHead.WIP.Holder, actor) && !o.wipResolvedOnMainline(ctx, depHead.WIP, mainlineSHA)
+			if derr != nil {
+				return false, fmt.Errorf("read upstream %s: %w", dep, derr)
+			}
+			if depHead.RecoveryDebt != "" {
+				current(ctx).set("reason", "upstream_recovery")
+				return false, fmt.Errorf("upstream %s has unresolved recovery debt", dep)
+			}
+			if depHead.Intent != nil {
+				return false, fmt.Errorf("%w on upstream %s", execution.ErrInterrupted, dep)
+			}
+			depWIPActive := depHead.WIP != nil && !sameWorktree(depHead.WIP.Holder, actor) && !o.WIPResolvedOnMainline(ctx, dep, depHead.WIP, mainlineSHA, headSHA)
 			depUnmerged := false
 			if !depWIPActive && depHead.LastAppliedSHA != "" && depHead.LastAppliedSHA != depHead.LastMainlineSHA {
 				sameOwner := depHead.LastAppliedBy != nil && sameWorktree(*depHead.LastAppliedBy, actor)
 				if !sameOwner {
 					if ok, aerr := o.Repo.IsAncestor(ctx, depHead.LastAppliedSHA, headSHA); aerr != nil || !ok {
-						depUnmerged = true
+						depUnmerged = !o.equivalent(ctx, dep, depHead.AppliedDigest, mainlineSHA, headSHA)
 					}
 				}
 			}
@@ -620,22 +777,6 @@ func (o *Orchestrator) validateStackGuards(
 	return wipAutoCleared, nil
 }
 
-func (o *Orchestrator) collectConsumedUpstreamOutputs(ctx context.Context, st config.StackConfig) map[string]string {
-	if len(st.DependsOn) == 0 {
-		return nil
-	}
-	out := map[string]string{}
-	for _, dep := range st.DependsOn {
-		if dh, _, err := o.Store.GetHead(ctx, dep); err == nil && dh.LiveOutputsSHA256 != "" {
-			out[dep] = dh.LiveOutputsSHA256
-		}
-	}
-	if len(out) == 0 {
-		return nil
-	}
-	return out
-}
-
 func (o *Orchestrator) runLocal(
 	ctx context.Context,
 	stackName string,
@@ -646,11 +787,9 @@ func (o *Orchestrator) runLocal(
 	dirty bool,
 	dirtyFiles []string,
 	isWIP bool,
-	wipAutoCleared bool,
 	wipRef string,
-	inputPins []ledger.InputPin,
 	opts Options,
-) error {
+) (result error) {
 	adp, err := engine.New(st.Engine)
 	if err != nil {
 		return err
@@ -658,6 +797,7 @@ func (o *Orchestrator) runLocal(
 
 	// Acquire fenced S3 CAS lease for mutating modes (retrying up to WaitLease if another actor races us),
 	// start heartbeat renewal so long applies never outlive lease TTL, and re-validate all guards under lease.
+	var session *execution.Session
 	var lease *ledger.Lease
 	var leaseETag string
 	var snap *gitx.SnapshotResult
@@ -685,30 +825,18 @@ func (o *Orchestrator) runLocal(
 			case <-time.After(sleep):
 			}
 		}
-		hbCtx, hbCancel := context.WithCancel(context.Background())
-		go func(curETag string) {
-			interval := leaseTTL / 3
-			if interval < 10*time.Second {
-				interval = 10 * time.Second
-			}
-			t := time.NewTicker(interval)
-			defer t.Stop()
-			for {
-				select {
-				case <-hbCtx.Done():
-					return
-				case <-t.C:
-					if nextETag, rerr := o.Store.RenewLease(hbCtx, stackName, lease, curETag, leaseTTL); rerr == nil {
-						curETag = nextETag
-					}
-				}
-			}
-		}(leaseETag)
-		defer func() {
-			hbCancel()
-			_ = o.Store.ReleaseLease(context.Background(), stackName, lease.Fence)
-		}()
-
+		guard := ledger.Keep(ctx, o.Store, lease, leaseETag, leaseTTL)
+		defer func() { result = errors.Join(result, context.Cause(guard.Context), guard.Close()) }()
+		ctx = guard.Context
+		bucket := st.StateBucket
+		if bucket == "" {
+			bucket = o.Cfg.Ledger.Bucket
+		}
+		session = &execution.Session{Store: o.Store, Guard: guard, Proof: opts.proof, Dependencies: st.DependsOn, StateBucket: bucket, StateKey: st.StateKey,
+			Record: ledger.RunRecord{RunID: runID, RepoID: o.Cfg.RepoID, Stack: stackName, Engine: st.Engine, Mode: string(opts.Mode), Runner: "local", Actor: actor, BaseSHA: headSHA, WIP: isWIP, StartedAt: time.Now().UTC()}}
+		if err := session.Open(); err != nil {
+			return err
+		}
 		// Re-read head under lease to eliminate check-then-lock TOCTOU races.
 		freshHead, _, herr := o.Store.GetHead(ctx, stackName)
 		if errors.Is(herr, ledger.ErrNotFound) {
@@ -716,13 +844,17 @@ func (o *Orchestrator) runLocal(
 		} else if herr != nil {
 			return herr
 		}
-		wipAutoCleared, err = o.validateStackGuards(ctx, stackName, st, freshHead, headSHA, mainlineSHA, actor, opts)
+		session.Proof.WIPResolved, err = o.validateStackGuards(ctx, stackName, st, freshHead, headSHA, mainlineSHA, actor, opts)
 		if err != nil {
 			return err
 		}
 		if opts.Changed {
 			needs, reason, nerr := o.stackNeedsRun(ctx, stackName, headSHA, dirty, dirtyFiles)
-			if nerr == nil && !needs {
+			if nerr != nil {
+				return nerr
+			}
+			if !needs {
+				current(ctx).set("outcome", "skipped")
 				fmt.Fprintf(opts.Out, "stack %s: skipped after acquiring lease (%s)\n", stackName, reason)
 				return nil
 			}
@@ -740,6 +872,19 @@ func (o *Orchestrator) runLocal(
 		}
 	}
 
+	if session != nil {
+		rev := headSHA
+		if snap != nil {
+			rev = snap.CommitSHA
+			now := time.Now().UTC()
+			session.WIP = &ledger.WIPLease{Holder: actor, SnapshotRef: wipRef, SnapshotSHA: snap.CommitSHA, TreeID: snap.TreeID, BaseSHA: headSHA, Since: now, ExpiresAt: now.Add(o.Cfg.Git.WIP.ParsedTTL())}
+		}
+		session.Proof.InputDigest = o.digest(ctx, stackName, rev)
+		if session.WIP != nil {
+			session.WIP.InputDigest = session.Proof.InputDigest
+			session.Record.TreeID = session.WIP.TreeID
+		}
+	}
 	minTTL := st.ParsedMaxDuration(o.Cfg.Defaults.ParsedMaxDuration())
 	endPlanCreds := phase(ctx, "plan_credentials")
 	planCreds, err := creds.Resolve(ctx, o.Cfg, st.Credentials.Plan, creds.Request{
@@ -747,6 +892,7 @@ func (o *Orchestrator) runLocal(
 	}, minTTL, opts.IgnoreTTL)
 	endPlanCreds(err)
 	if err != nil {
+		current(ctx).set("reason", "plan_credentials")
 		return err
 	}
 	tmpRun, err := os.MkdirTemp("", "yuba-local-*")
@@ -792,6 +938,9 @@ func (o *Orchestrator) runLocal(
 		return err
 	}
 
+	if art.Cleanup != nil {
+		defer art.Cleanup()
+	}
 	// Evaluate Formae-style Plan-JSON gate.
 	viols := engine.EvaluateGate(sum, engine.GatePolicy{
 		Mode:         opts.Mode,
@@ -814,6 +963,7 @@ func (o *Orchestrator) runLocal(
 		cleanupPlanCreds()
 		return nil
 	}
+	session.Planned(art, sum)
 	if sum.IsNoOp() {
 		// Record verified no-op convergence in the ledger so --changed stops re-planning this stack.
 		var liveOutHash string
@@ -824,60 +974,13 @@ func (o *Orchestrator) runLocal(
 		}
 		cleanupPlanCreds()
 
-		finishedAt := time.Now().UTC()
-		var newStateFP string
-		if st.StateKey != "" {
-			sb := st.StateBucket
-			if sb == "" {
-				sb = o.Cfg.Ledger.Bucket
-			}
-			if fp, ferr := o.Store.HeadObjectFingerprint(ctx, sb, st.StateKey); ferr == nil {
-				newStateFP = fp
-			}
+		if err := o.checkCheckout(ctx, headSHA, snap); err != nil {
+			return err
 		}
-		consumedUp := o.collectConsumedUpstreamOutputs(ctx, st)
-		if _, _, headErr := ledger.WriteHeadFenced(ctx, o.Store, stackName, lease.Fence, func(h *ledger.Head) error {
-			h.Intent = nil
-			h.Engine = st.Engine
-			if art.EngineVersion != "" {
-				h.EngineVersion = art.EngineVersion
-			}
-			h.LastRunID = runID
-			h.LastAttemptedSHA = headSHA
-			h.LastAppliedBy = &actor
-			h.LastAppliedAt = &finishedAt
-			if newStateFP != "" {
-				h.StateFingerprint = newStateFP
-			}
-			if liveOutHash != "" {
-				h.LiveOutputsSHA256 = liveOutHash
-			}
-			h.Inputs = inputPins
-			if !art.Targeted {
-				h.RecoveryDebt = ""
-				h.LastConvergedSHA = headSHA
-				h.LastAppliedSHA = headSHA
-				if consumedUp != nil {
-					h.ConsumedUpstreamOutputs = consumedUp
-				}
-				if !isWIP {
-					h.LastMainlineSHA = headSHA
-					if liveOutHash != "" {
-						h.MainlineOutputsSHA256 = liveOutHash
-					}
-					if h.WIP != nil && (wipAutoCleared || sameWorktree(h.WIP.Holder, actor) || opts.Mode == engine.ModeReconcile) {
-						h.WIP = nil
-					}
-					if opts.Mode == engine.ModeReconcile {
-						h.Targeted = false
-					}
-				}
-			}
-			return nil
-		}); headErr != nil {
-			return fmt.Errorf("record no-op convergence in ledger: %w", headErr)
+		if err := session.Finish(&engine.ApplyResult{OutputsSHA256: liveOutHash}, nil, true); err != nil {
+			return err
 		}
-		fmt.Fprintf(opts.Out, "✓ no changes to apply (ledger converged at %s)\n", shortSHA(headSHA))
+		fmt.Fprintf(opts.Out, "✓ no changes to apply at %s\n", shortSHA(headSHA))
 		return nil
 	}
 	cleanupPlanCreds() // drop PLAN credentials immediately before prompting!
@@ -898,6 +1001,7 @@ func (o *Orchestrator) runLocal(
 	}, minTTL, opts.IgnoreTTL)
 	endApplyCreds(err)
 	if err != nil {
+		current(ctx).set("reason", "apply_credentials")
 		return err
 	}
 	applyEnv, cleanupApplyCreds, err := creds.Materialize(tmpRun, applyCreds)
@@ -906,26 +1010,12 @@ func (o *Orchestrator) runLocal(
 	}
 	defer cleanupApplyCreds()
 
-	// Write pre-apply intent record (crash safety).
-	plannedAddrs := make([]string, 0, len(sum.Changes))
-	for _, c := range sum.Changes {
-		plannedAddrs = append(plannedAddrs, c.Address)
+	if err := o.checkCheckout(ctx, headSHA, snap); err != nil {
+		return err
 	}
-	if _, _, err := ledger.WriteHeadFenced(ctx, o.Store, stackName, lease.Fence, func(h *ledger.Head) error {
-		h.Engine = st.Engine
-		h.Intent = &ledger.Intent{
-			RunID:     runID,
-			Fence:     lease.Fence,
-			Actor:     actor,
-			Mode:      string(opts.Mode),
-			Planned:   plannedAddrs,
-			StartedAt: time.Now().UTC(),
-		}
-		return nil
-	}); err != nil {
-		return fmt.Errorf("write pre-apply intent: %w", err)
+	if err := session.Begin(actor); err != nil {
+		return err
 	}
-
 	endApply := phase(ctx, "apply")
 	applyRes, applyErr := adp.Apply(ctx, st, art, engine.ApplyOptions{
 		WorkDir: execDir,
@@ -934,155 +1024,18 @@ func (o *Orchestrator) runLocal(
 	})
 
 	endApply(applyErr)
-	finishedAt := time.Now().UTC()
-	status := "SUCCEEDED"
-	errStr := ""
-	if applyErr != nil {
-		status = "FAILED"
-		errStr = applyErr.Error()
-	}
-
-	var newStateFP string
-	if st.StateKey != "" {
-		sb := st.StateBucket
-		if sb == "" {
-			sb = o.Cfg.Ledger.Bucket
-		}
-		if fp, ferr := o.Store.HeadObjectFingerprint(ctx, sb, st.StateKey); ferr == nil {
-			newStateFP = fp
-		}
-	}
-
-	rec := &ledger.RunRecord{
-		RunID:            runID,
-		RepoID:           o.Cfg.RepoID,
-		Stack:            stackName,
-		Engine:           st.Engine,
-		EngineVersion:    art.EngineVersion,
-		Mode:             string(opts.Mode),
-		Runner:           "local",
-		Actor:            actor,
-		ApprovedBy:       &actor,
-		Fence:            lease.Fence,
-		BaseSHA:          headSHA,
-		WIP:              isWIP,
-		Targeted:         art.Targeted,
-		PlanSHA256:       art.SHA256,
-		Changes:          sum.Changes,
-		Inputs:           inputPins,
-		Status:           status,
-		Error:            errStr,
-		StartedAt:        startedAt,
-		FinishedAt:       finishedAt,
-		StateFingerprint: newStateFP,
-	}
-	if snap != nil {
-		rec.TreeID = snap.TreeID
-	}
 	if applyRes != nil {
-		rec.AppliedAddrs = applyRes.AppliedAddrs
 		current(ctx).set("applied_count", len(applyRes.AppliedAddrs))
 		current(ctx).set("failed_count", len(applyRes.FailedAddrs))
-		rec.FailedAddrs = applyRes.FailedAddrs
 	}
-	if recordErr := o.Store.PutRunRecord(ctx, stackName, rec); recordErr != nil {
-		current(ctx).set("audit_write_failed", true)
-		fmt.Fprintln(opts.Out, "warning: could not persist apply audit record")
+	if err := session.Finish(applyRes, applyErr, false); err != nil {
+		if session.Record.Outcome == "partial" {
+			current(ctx).set("outcome", "partial")
+		}
+		return err
 	}
-
-	consumedUp := o.collectConsumedUpstreamOutputs(ctx, st)
-
-	// Finalize head ledger even on partial failure so mutated resources get provenance,
-	// without advancing converged SHA on failed applies.
-	_, _, headErr := ledger.WriteHeadFenced(ctx, o.Store, stackName, lease.Fence, func(h *ledger.Head) error {
-		h.Intent = nil
-		h.Engine = st.Engine
-		if art.EngineVersion != "" {
-			h.EngineVersion = art.EngineVersion
-		}
-		h.LastRunID = runID
-		h.LastAttemptedSHA = headSHA
-		h.LastAppliedBy = &actor
-		h.LastAppliedAt = &finishedAt
-		if newStateFP != "" {
-			h.StateFingerprint = newStateFP
-		}
-		h.Inputs = inputPins
-		if art.Targeted {
-			h.Targeted = true
-		} else if opts.Mode == engine.ModeReconcile && applyErr == nil {
-			h.Targeted = false
-		}
-		if applyErr != nil {
-			h.RecoveryDebt = fmt.Sprintf("apply failed at %s (run %s)", shortSHA(headSHA), runID)
-			if isWIP && snap != nil && h.WIP == nil {
-				h.WIP = &ledger.WIPLease{
-					Holder:      actor,
-					SnapshotRef: wipRef,
-					SnapshotSHA: snap.CommitSHA,
-					TreeID:      snap.TreeID,
-					BaseSHA:     headSHA,
-					Touched:     rec.AppliedAddrs,
-					Since:       finishedAt,
-					ExpiresAt:   finishedAt.Add(o.Cfg.Git.WIP.ParsedTTL()),
-				}
-			}
-		} else {
-			h.RecoveryDebt = ""
-			if !art.Targeted {
-				h.LastConvergedSHA = headSHA
-				h.LastAppliedSHA = headSHA
-				if consumedUp != nil {
-					h.ConsumedUpstreamOutputs = consumedUp
-				}
-			} else if h.LastAppliedSHA == "" {
-				h.LastAppliedSHA = headSHA
-			}
-			if applyRes != nil && applyRes.OutputsSHA256 != "" {
-				h.LiveOutputsSHA256 = applyRes.OutputsSHA256
-			}
-			if !isWIP {
-				if !art.Targeted {
-					h.LastMainlineSHA = headSHA
-					if applyRes != nil && applyRes.OutputsSHA256 != "" {
-						h.MainlineOutputsSHA256 = applyRes.OutputsSHA256
-					}
-				}
-				if h.WIP != nil && (wipAutoCleared || sameWorktree(h.WIP.Holder, actor) || opts.Mode == engine.ModeReconcile) {
-					h.WIP = nil
-				}
-			} else if snap != nil {
-				h.WIP = &ledger.WIPLease{
-					Holder:      actor,
-					SnapshotRef: wipRef,
-					SnapshotSHA: snap.CommitSHA,
-					TreeID:      snap.TreeID,
-					BaseSHA:     headSHA,
-					Touched:     rec.AppliedAddrs,
-					Since:       finishedAt,
-					ExpiresAt:   finishedAt.Add(o.Cfg.Git.WIP.ParsedTTL()),
-				}
-			}
-		}
-		for _, addr := range rec.AppliedAddrs {
-			h.Resources[addr] = ledger.ResourceProvenance{
-				LastSHA:   headSHA,
-				RunID:     runID,
-				Action:    string(opts.Mode),
-				Actor:     actor,
-				AppliedAt: finishedAt,
-			}
-		}
-		return nil
-	})
-
-	if applyErr != nil {
-		return applyErr
-	}
-	if headErr != nil {
-		return fmt.Errorf("finalize ledger head: %w", headErr)
-	}
-
+	current(ctx).set("outcome", "applied")
+	finishedAt := session.Record.FinishedAt
 	// Execute client-side post_apply hooks.
 	for _, hook := range st.Hooks.PostApply {
 		if hook.On != "client" {
@@ -1093,6 +1046,7 @@ func (o *Orchestrator) runLocal(
 		hcmd.Stdout = opts.Out
 		hcmd.Stderr = opts.Out
 		if herr := hcmd.Run(); herr != nil {
+			current(ctx).set("reason", "post_apply_hook")
 			return fmt.Errorf("post_apply client hook %v: %w", hook.Run, herr)
 		}
 	}
@@ -1138,6 +1092,7 @@ func (o *Orchestrator) runRemote(
 	client := &runner.SSHClient{Target: rc}
 	endSubmit := phase(ctx, "remote_submit")
 	_, err = client.Submit(ctx, runner.SubmitMsg{
+		Proof:          opts.proof,
 		RunID:          runID,
 		RepoID:         o.Cfg.RepoID,
 		Stack:          stackName,
@@ -1179,6 +1134,9 @@ func (o *Orchestrator) runRemote(
 	}
 	if stMsg.State.IsTerminal() {
 		if stMsg.State != runner.StateSucceeded {
+			if stMsg.Reason != "" {
+				current(ctx).set("reason", stMsg.Reason)
+			}
 			return fmt.Errorf("remote run %s ended in state %s: %s", runID, stMsg.State, stMsg.Error)
 		}
 		return nil
@@ -1204,7 +1162,9 @@ func (o *Orchestrator) runRemote(
 	}, minTTL, opts.IgnoreTTL)
 	endApplyCreds(err)
 	if err != nil {
-		return err
+		current(ctx).set("reason", "apply_credentials")
+		_, cancelErr := client.Cancel(ctx, runID, "graceful")
+		return errors.Join(err, cancelErr)
 	}
 	if _, err := client.Approve(ctx, runner.ApproveMsg{
 		RunID:      runID,
@@ -1212,6 +1172,8 @@ func (o *Orchestrator) runRemote(
 		Actor:      actor,
 		ApplyCreds: applyCreds,
 	}); err != nil {
+		current(ctx).set("outcome", "unknown")
+		current(ctx).set("reason", "approval_transport")
 		return err
 	}
 	fmt.Fprintf(opts.Out, "✓ approved remote run %s (safe to disconnect; re-attach with `yuba runs tail %s`)\n", runID, runID)
@@ -1223,11 +1185,20 @@ func (o *Orchestrator) runRemote(
 		endApply(err)
 	}
 	if err != nil {
+		current(ctx).set("outcome", "unknown")
+		current(ctx).set("reason", "runner_disconnected")
 		return err
 	}
 	if finalSt.State != runner.StateSucceeded {
+		if finalSt.Reason != "" {
+			current(ctx).set("reason", finalSt.Reason)
+		}
+		if finalSt.Partial {
+			current(ctx).set("outcome", "partial")
+		}
 		return fmt.Errorf("remote run %s ended in state %s: %s", runID, finalSt.State, finalSt.Error)
 	}
+	current(ctx).set("outcome", "applied")
 	return nil
 }
 
@@ -1276,4 +1247,34 @@ func toSet(items []string) map[string]bool {
 		m[it] = true
 	}
 	return m
+}
+
+// A local run reads the working directory. Refuse to attribute a plan to a
+// stale Git snapshot if another process changed it while approval was pending.
+func (o *Orchestrator) checkCheckout(ctx context.Context, head string, snap *gitx.SnapshotResult) error {
+	rev, err := o.Repo.HeadSHA(ctx)
+	if err != nil {
+		return err
+	}
+	if rev != head {
+		return execution.ErrChanged
+	}
+	if snap == nil {
+		dirty, err := o.Repo.IsDirty(ctx)
+		if err != nil {
+			return err
+		}
+		if dirty {
+			return fmt.Errorf("checkout changed while planning: %w", execution.ErrChanged)
+		}
+		return nil
+	}
+	tree, err := o.Repo.WorktreeTree(ctx, head)
+	if err != nil {
+		return err
+	}
+	if tree != snap.TreeID {
+		return fmt.Errorf("WIP changed while planning: %w", execution.ErrChanged)
+	}
+	return nil
 }

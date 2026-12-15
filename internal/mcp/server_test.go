@@ -15,7 +15,7 @@ import (
 func TestMCPReadOnlySurface(t *testing.T) {
 	st := ledger.NewMemoryStore()
 	now := time.Now().UTC()
-	_, _, err := ledger.WriteHeadFenced(context.Background(), st, "apps", 1, func(h *ledger.Head) error {
+	_, _, err := ledger.WriteHeadFenced(context.Background(), st, "apps", 0, func(h *ledger.Head) error {
 		h.LastMainlineSHA = "abc1234"
 		h.Resources["helm_release.api"] = ledger.ResourceProvenance{
 			LastSHA:   "abc1234",

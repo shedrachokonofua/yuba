@@ -121,6 +121,7 @@ func (b *limitedBuffer) String() string {
 }
 
 type sshConn struct {
+	fenced bool
 	cmd    *exec.Cmd
 	stdin  io.WriteCloser
 	stdout io.ReadCloser
@@ -257,6 +258,7 @@ func (c *SSHClient) open(ctx context.Context) (*sshConn, error) {
 			formatProtoMismatch(wantProto, clientVer, srvHello.Proto, srvHello.Version))
 	}
 
+	sc.fenced = srvHello.Fenced
 	return sc, nil
 }
 
@@ -266,6 +268,9 @@ func (c *SSHClient) Submit(ctx context.Context, sub SubmitMsg) (*StatusMsg, erro
 		return nil, err
 	}
 	defer func() { _ = sc.closeGraceful(defaultCloseWait) }()
+	if sub.Mode != "" && sub.Mode != "plan" && !sc.fenced {
+		return nil, errors.New("runner lacks fenced execution support; upgrade runner before applying")
+	}
 	if err := WriteFrame(sc.stdin, FrameSubmit, sub); err != nil {
 		waitErr := sc.closeGraceful(defaultCloseWait)
 		return nil, formatTransportErr("runner submit write failed", c.Target.SSH, err, waitErr, sc.stderr.String())
@@ -279,6 +284,9 @@ func (c *SSHClient) Approve(ctx context.Context, msg ApproveMsg) (*StatusMsg, er
 		return nil, err
 	}
 	defer func() { _ = sc.closeGraceful(defaultCloseWait) }()
+	if !sc.fenced {
+		return nil, errors.New("runner lacks fenced execution support; upgrade runner before approval")
+	}
 	if err := WriteFrame(sc.stdin, FrameApprove, msg); err != nil {
 		waitErr := sc.closeGraceful(defaultCloseWait)
 		return nil, formatTransportErr("runner approve write failed", c.Target.SSH, err, waitErr, sc.stderr.String())

@@ -11,6 +11,7 @@ import (
 	"github.com/shedrachokonofua/yuba/internal/config"
 	"github.com/shedrachokonofua/yuba/internal/creds"
 	"github.com/shedrachokonofua/yuba/internal/engine"
+	"github.com/shedrachokonofua/yuba/internal/execution"
 	"github.com/shedrachokonofua/yuba/internal/ledger"
 )
 
@@ -38,6 +39,7 @@ const (
 const maxFrameBytes = 128 * 1024 * 1024 // 128 MiB cap
 
 type HelloMsg struct {
+	Fenced  bool   `json:"fenced,omitempty"`
 	Proto   int    `json:"proto"`
 	Role    string `json:"role,omitempty"`
 	Version string `json:"version,omitempty"`
@@ -58,6 +60,8 @@ func formatProtoMismatch(clientProto int, clientVersion string, runnerProto int,
 }
 
 type SubmitMsg struct {
+	Proof          execution.Proof      `json:"proof"`
+	Approver       ledger.Actor         `json:"-"`
 	RunID          string               `json:"run_id"`
 	RepoID         string               `json:"repo_id"`
 	Stack          string               `json:"stack"`
@@ -110,6 +114,8 @@ type CancelMsg struct {
 }
 
 type StatusMsg struct {
+	Reason     string              `json:"reason,omitempty"`
+	Partial    bool                `json:"partial,omitempty"`
 	RunID      string              `json:"run_id"`
 	Stack      string              `json:"stack"`
 	State      RunState            `json:"state"`

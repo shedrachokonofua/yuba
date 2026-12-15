@@ -178,6 +178,8 @@ func (s *S3Store) AcquireLease(ctx context.Context, stack string, runID string, 
 	var prevFence uint64
 	if head, _, err := s.GetHead(ctx, stack); err == nil {
 		prevFence = head.LastFence
+	} else if !errors.Is(err, ErrNotFound) {
+		return nil, "", err
 	}
 
 	existing, etag, err := s.GetLease(ctx, stack)
@@ -224,8 +226,12 @@ func (s *S3Store) AcquireLease(ctx context.Context, stack string, runID string, 
 }
 
 func (s *S3Store) RenewLease(ctx context.Context, stack string, lease *Lease, etag string, ttl time.Duration) (string, error) {
-	lease.ExpiresAt = time.Now().UTC().Add(ttl)
-	raw, err := json.MarshalIndent(lease, "", "  ")
+	if !time.Now().Before(lease.ExpiresAt) {
+		return "", ErrStaleFence
+	}
+	renewed := *lease
+	renewed.ExpiresAt = time.Now().UTC().Add(ttl)
+	raw, err := json.MarshalIndent(&renewed, "", "  ")
 	if err != nil {
 		return "", err
 	}
@@ -238,6 +244,7 @@ func (s *S3Store) RenewLease(ctx context.Context, stack string, lease *Lease, et
 		}
 		return "", err
 	}
+	lease.ExpiresAt = renewed.ExpiresAt
 	return aws.ToString(out.ETag), nil
 }
 
@@ -283,16 +290,32 @@ func (s *S3Store) PutRunRecord(ctx context.Context, stack string, rec *RunRecord
 	return err
 }
 
-func (s *S3Store) ListRuns(ctx context.Context, stack string, limit int) ([]RunRecord, error) {
-	pref := s.key(stack, "runs") + "/"
-	out, err := s.client.ListObjectsV2(ctx, &s3.ListObjectsV2Input{
-		Bucket: aws.String(s.bucket),
-		Prefix: aws.String(pref),
-	})
+func (s *S3Store) GetRunRecord(ctx context.Context, stack, id string) (*RunRecord, error) {
+	g, err := s.client.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(s.bucket), Key: aws.String(s.key(stack, path.Join("runs", id+".json")))})
 	if err != nil {
 		return nil, err
 	}
-	objs := out.Contents
+	defer g.Body.Close()
+	var rec RunRecord
+	if err := json.NewDecoder(g.Body).Decode(&rec); err != nil {
+		return nil, err
+	}
+	return &rec, nil
+}
+func (s *S3Store) ListRuns(ctx context.Context, stack string, limit int) ([]RunRecord, error) {
+	pref := s.key(stack, "runs") + "/"
+	pages := s3.NewListObjectsV2Paginator(s.client, &s3.ListObjectsV2Input{
+		Bucket: aws.String(s.bucket),
+		Prefix: aws.String(pref),
+	})
+	var objs []types.Object
+	for pages.HasMorePages() {
+		page, err := pages.NextPage(ctx)
+		if err != nil {
+			return nil, err
+		}
+		objs = append(objs, page.Contents...)
+	}
 	sort.Slice(objs, func(i, j int) bool {
 		return aws.ToTime(objs[i].LastModified).After(aws.ToTime(objs[j].LastModified))
 	})
@@ -306,14 +329,18 @@ func (s *S3Store) ListRuns(ctx context.Context, stack string, limit int) ([]RunR
 			Key:    o.Key,
 		})
 		if err != nil {
-			continue
+			return nil, fmt.Errorf("read run record: %w", err)
 		}
-		raw, _ := io.ReadAll(g.Body)
+		raw, readErr := io.ReadAll(g.Body)
 		_ = g.Body.Close()
 		var r RunRecord
-		if json.Unmarshal(raw, &r) == nil {
-			recs = append(recs, r)
+		if readErr != nil {
+			return nil, readErr
 		}
+		if err := json.Unmarshal(raw, &r); err != nil {
+			return nil, fmt.Errorf("decode run record: %w", err)
+		}
+		recs = append(recs, r)
 	}
 	return recs, nil
 }

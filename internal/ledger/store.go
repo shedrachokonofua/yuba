@@ -26,6 +26,7 @@ type Store interface {
 	RenewLease(ctx context.Context, stack string, lease *Lease, etag string, ttl time.Duration) (newETag string, err error)
 	ReleaseLease(ctx context.Context, stack string, expectedFence uint64) error
 
+	GetRunRecord(ctx context.Context, stack, runID string) (*RunRecord, error)
 	// Immutable run audit records (If-None-Match: *).
 	PutRunRecord(ctx context.Context, stack string, rec *RunRecord) error
 	ListRuns(ctx context.Context, stack string, limit int) ([]RunRecord, error)
@@ -39,12 +40,36 @@ type Store interface {
 
 // WriteHeadFenced enforces monotonic fencing before performing a CAS PutHead.
 func WriteHeadFenced(ctx context.Context, s Store, stack string, fence uint64, mutate func(*Head) error) (*Head, string, error) {
+	return writeHead(ctx, s, stack, fence, nil, mutate)
+}
+
+// WriteHeadAt also binds the CAS to the exact revision validated by the caller.
+func WriteHeadAt(ctx context.Context, s Store, stack string, fence uint64, tag string, mutate func(*Head) error) (*Head, string, error) {
+	return writeHead(ctx, s, stack, fence, &tag, mutate)
+}
+func writeHead(ctx context.Context, s Store, stack string, fence uint64, expected *string, mutate func(*Head) error) (*Head, string, error) {
 	head, etag, err := s.GetHead(ctx, stack)
 	if errors.Is(err, ErrNotFound) {
 		head = &Head{Stack: stack, Resources: map[string]ResourceProvenance{}}
 		etag = ""
 	} else if err != nil {
 		return nil, "", err
+	}
+	if expected != nil && etag != *expected {
+		return nil, "", ErrCASConflict
+	}
+	if fence > 0 {
+		l, _, err := s.GetLease(ctx, stack)
+		if err != nil {
+			return nil, "", fmt.Errorf("verify ownership: %w", err)
+		}
+		if l == nil || l.Fence != fence || !time.Now().Before(l.ExpiresAt) {
+			return nil, "", ErrStaleFence
+		}
+	} else if l, _, err := s.GetLease(ctx, stack); err != nil && !errors.Is(err, ErrNotFound) {
+		return nil, "", err
+	} else if l != nil && time.Now().Before(l.ExpiresAt) {
+		return nil, "", ErrLeaseHeld
 	}
 	if fence > 0 && fence < head.LastFence {
 		return nil, "", fmt.Errorf("%w: caller fence %d < ledger fence %d", ErrStaleFence, fence, head.LastFence)
