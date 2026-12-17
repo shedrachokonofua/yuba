@@ -6,9 +6,9 @@ require (
 	github.com/aws/aws-sdk-go-v2 v1.36.3
 	github.com/aws/aws-sdk-go-v2/config v1.29.14
 	github.com/aws/aws-sdk-go-v2/service/s3 v1.79.3
-	github.com/aws/smithy-go v1.22.2
-	github.com/bmatcuk/doublestar/v4 v4.8.1
-	github.com/spf13/cobra v1.9.1
+	github.com/aws/smithy-go v1.30.1
+	github.com/bmatcuk/doublestar/v4 v4.10.7
+	github.com/spf13/cobra v1.10.2
 	golang.org/x/crypto v0.37.0
 	golang.org/x/sys v0.32.0
 	gopkg.in/yaml.v3 v3.0.1
@@ -30,5 +30,5 @@ require (
 	github.com/aws/aws-sdk-go-v2/service/ssooidc v1.30.1 // indirect
 	github.com/aws/aws-sdk-go-v2/service/sts v1.33.19 // indirect
 	github.com/inconshreveable/mousetrap v1.1.0 // indirect
-	github.com/spf13/pflag v1.0.6 // indirect
+	github.com/spf13/pflag v1.0.9 // indirect
 )
