@@ -41,8 +41,8 @@ func (t *TofuAdapter) Version(ctx context.Context, env map[string]string) (strin
 	return v.TerraformVersion, nil
 }
 
-// tofuPlanJSON is the minimal redacted subset parsed from `tofu show -json plan.bin`.
-// Deliberately omits `before` and `after` so sensitive attribute values are never retained in memory.
+// tofuPlanJSON is the minimal subset parsed from `tofu show -json plan.bin`.
+// `change` stays raw: describeChange reads names out of it and drops the values.
 type tofuPlanJSON struct {
 	ResourceChanges []struct {
 		Address         string `json:"address"`
@@ -53,6 +53,7 @@ type tofuPlanJSON struct {
 			Importing *struct {
 				ID string `json:"id"`
 			} `json:"importing"`
+			changeValues
 		} `json:"change"`
 	} `json:"resource_changes"`
 	OutputChanges map[string]struct {
@@ -63,7 +64,10 @@ type tofuPlanJSON struct {
 // ParseTofuPlanJSON converts `tofu show -json` output into a strictly redacted PlanSummary.
 func ParseTofuPlanJSON(raw []byte) (*PlanSummary, error) {
 	var pj tofuPlanJSON
-	if err := json.Unmarshal(raw, &pj); err != nil {
+	// UseNumber: a float would lose digits, and its parse error would quote the value.
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if err := dec.Decode(&pj); err != nil {
 		return nil, fmt.Errorf("parse tofu plan JSON: %w", err)
 	}
 	sum := &PlanSummary{}
@@ -99,9 +103,11 @@ func ParseTofuPlanJSON(raw []byte) (*PlanSummary, error) {
 			sum.StructuralWhy = append(sum.StructuralWhy, "forget:"+rc.Address)
 		}
 		sum.Changes = append(sum.Changes, ledger.RedactedChange{
-			Address: rc.Address,
-			Type:    rc.Type,
-			Actions: rc.Change.Actions,
+			Address:    rc.Address,
+			Type:       rc.Type,
+			Actions:    rc.Change.Actions,
+			Kinds:      manifestKinds(rc.Type, rc.Change.changeValues),
+			Attributes: changedAttributes(rc.Change.changeValues),
 		})
 	}
 	for _, oc := range pj.OutputChanges {

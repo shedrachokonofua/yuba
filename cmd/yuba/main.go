@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -186,6 +187,7 @@ stacks:
 	{
 		var fast, local, remote, changed, skipLocal, deferWIP, ignoreTTL bool
 		var targets []string
+		var jsonFile string
 		c := &cobra.Command{
 			Use:   "plan [stack...]",
 			Short: "Preview redacted diff, provenance, and revert/WIP warnings",
@@ -195,15 +197,38 @@ stacks:
 					return err
 				}
 				orch := &orchestrator.Orchestrator{Cfg: cfg, Store: store, Repo: repo}
-				return orch.RunStacks(cmd.Context(), args, orchestrator.Options{
+				if jsonFile != "" {
+					// A plan left over from an earlier run must never pass for this one.
+					if err := os.Remove(jsonFile); err != nil && !errors.Is(err, os.ErrNotExist) {
+						return err
+					}
+				}
+				commit, err := repo.HeadSHA(cmd.Context())
+				if err != nil {
+					return err
+				}
+				report := planReport{Version: 1, Commit: commit, Stacks: []stackPlan{}}
+				err = orch.RunStacks(cmd.Context(), args, orchestrator.Options{
+					OnPlan: func(stack string, sum *engine.PlanSummary) {
+						report.Stacks = append(report.Stacks, stackPlan{Stack: stack, PlanSummary: sum})
+					},
 					Mode: engine.ModePlan, Fast: fast, Targets: targets, ForceLocal: local, ForceRemote: remote,
 					Changed: changed, SkipLocal: skipLocal, DeferWIP: deferWIP,
 					IgnoreTTL: ignoreTTL, Out: cmd.OutOrStdout(), In: cmd.InOrStdin(),
 				})
+				if err != nil || jsonFile == "" {
+					return err
+				}
+				raw, err := json.MarshalIndent(report, "", "  ")
+				if err != nil {
+					return err
+				}
+				return os.WriteFile(jsonFile, append(raw, '\n'), 0o600)
 			},
 		}
 		c.Flags().BoolVar(&fast, "fast", false, "2-phase targeted plan (-refresh=false -> -target-file)")
 		c.Flags().StringSliceVar(&targets, "target", nil, "limit plan to specific resource address(es)")
+		c.Flags().StringVar(&jsonFile, "json", "", "also write the redacted plan to this file, once every stack has planned")
 		c.Flags().BoolVar(&local, "local", false, "run locally (ignore configured remote runner)")
 		c.Flags().BoolVar(&remote, "remote", false, "require remote runner execution")
 		c.Flags().BoolVar(&changed, "changed", false, "only run stacks with changes since their ledger converged SHA")
@@ -834,4 +859,16 @@ func short(s string) string {
 		return s[:8]
 	}
 	return s
+}
+
+// planReport is what `yuba plan --json` writes: names and actions, never values.
+type planReport struct {
+	Version int         `json:"version"`
+	Commit  string      `json:"commit"`
+	Stacks  []stackPlan `json:"stacks"`
+}
+
+type stackPlan struct {
+	Stack string `json:"stack"`
+	*engine.PlanSummary
 }

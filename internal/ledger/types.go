@@ -128,6 +128,10 @@ type RedactedChange struct {
 	Address string   `json:"address"`
 	Type    string   `json:"type,omitempty"`
 	Actions []string `json:"actions"` // e.g. ["update"], ["delete","create"]
+	// Kinds names the Kubernetes objects a manifest resource holds, before and after.
+	Kinds []string `json:"kinds,omitempty"`
+	// Attributes names what changes, never the values.
+	Attributes []string `json:"attributes,omitempty"`
 }
 
 // RunRecord is written immutably once per run (`runs/r_<id>.json`, If-None-Match: *).

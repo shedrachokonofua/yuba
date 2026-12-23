@@ -142,7 +142,7 @@ Every operational verb takes an **optional positional `[stack]`**. Omit it and `
 
 | Command | Purpose |
 |---|---|
-| `yuba plan [stack]` | Preview diff, resource provenance, and revert/WIP warnings without mutating. |
+| `yuba plan [stack]` | Preview diff, resource provenance, and revert/WIP warnings without mutating. `--json FILE` also writes address, type, kinds, actions and changed attribute names, without values. |
 | `yuba apply [stack]` | Apply in **patch mode** (default: blocks deletes/replaces unless `--allow <addr>`). Auto-detects dirty/unpushed trees as WIP. |
 | `yuba reconcile [stack]` | Strict full-parity converge from a clean detached worktree of `origin/main` (allows deletes, clears resolved WIP debt). |
 | `yuba status` | Overview of every stack: last mainline SHA, last applied SHA, active leases/WIP, and out-of-band state drift. |

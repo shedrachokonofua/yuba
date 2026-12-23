@@ -51,8 +51,10 @@ type Options struct {
 	TakeWIP     bool
 	IgnoreTTL   bool
 	AutoApprove bool
-	Out         io.Writer
-	In          io.Reader
+	// OnPlan receives each stack's redacted plan as it is made.
+	OnPlan func(stack string, sum *engine.PlanSummary)
+	Out    io.Writer
+	In     io.Reader
 }
 
 type Orchestrator struct {
@@ -956,6 +958,9 @@ func (o *Orchestrator) runLocal(
 		current(ctx).set("targeted", art.Targeted)
 	}
 	printSummary(opts.Out, sum, viols)
+	if opts.OnPlan != nil {
+		opts.OnPlan(stackName, sum)
+	}
 	if len(viols) > 0 {
 		current(ctx).set("reason", "plan_gate")
 		cleanupPlanCreds()
@@ -1125,6 +1130,9 @@ func (o *Orchestrator) runRemote(
 		gotSummary = &sm
 		current(ctx).plan(sm.Summary, len(sm.Violations))
 		printSummary(opts.Out, sm.Summary, sm.Violations)
+		if opts.OnPlan != nil {
+			opts.OnPlan(stackName, sm.Summary)
+		}
 	})
 	if err == nil && stMsg.State.IsTerminal() && stMsg.State != runner.StateSucceeded {
 		endPlan(errors.New("remote plan failed"))
