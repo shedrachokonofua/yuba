@@ -167,9 +167,23 @@
           "additionalProperties": { "type": "string" }
         },
         "flake": { "type": "string" },
-        "targets": {
-          "type": "array",
-          "items": { "type": "string" }
+        "build_store": {
+          "type": "string",
+          "description": "nixos: Nix store that builds the systems, e.g. ssh-ng://root@builder. Defaults to the local store."
+        },
+        "hosts": {
+          "type": "object",
+          "description": "nixos: the machines, by name",
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["address", "host_key"],
+            "properties": {
+              "attr": { "type": "string", "description": "Flake attribute; defaults to the host's name" },
+              "address": { "type": "string", "description": "ssh destination, e.g. root@10.0.0.5" },
+              "host_key": { "type": "string", "description": "The host's public ssh key: \"<type> <base64>\"" }
+            }
+          }
         },
         "playbook": { "type": "string" },
         "inventory": { "type": "string" },

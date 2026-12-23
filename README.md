@@ -328,7 +328,6 @@ Sending `SIGTERM` to the whole cgroup kills OpenTofu and all provider plugins si
 - `yuba runs cancel <id>` — supervisor sends **one `SIGINT`** to OpenTofu (graceful stop, persists completed state).
 - `yuba runs cancel --force <id>` — sends a **second `SIGINT`**.
 - `yuba runs cancel --kill <id>` — runs `systemctl stop` (`KillMode=mixed` escalates to `SIGKILL` only after `TimeoutStopSec`).
-- **NixOS:** refuses cancel once `switch-to-configuration` has begun unless `--kill` is passed.
 
 ---
 
@@ -424,7 +423,14 @@ stacks:
   edge-hosts:
     engine: nixos
     flake: ".#nixosConfigurations"
-    targets: ["edge-01", "edge-02"]
+    # build_store: ssh-ng://root@builder   # build there instead of locally
+    hosts:
+      edge-01:                             # also the flake attribute, unless `attr` is set
+        address: root@10.0.0.11
+        host_key: ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleExampleExampleExampleExampleExample01
+      edge-02:
+        address: root@10.0.0.12
+        host_key: ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleExampleExampleExampleExampleExample02
     watch: ["nix/**"]
     credentials:
       apply: [ssh]
@@ -448,12 +454,12 @@ Every engine implements the same internal interface (`Detect`, `Plan`, `Gate`, `
 
 | Guarantee | `tofu` (OpenTofu ≥ 1.10) | `nixos` | `ansible` |
 |---|---|---|---|
-| **Approval binds exact execution** | ✅ Saved `plan.bin` (`sha256` verified) | ✅ Built store path (`nix copy` → `set` → `switch`, never rebuilt at apply time) | ❌ Preview only (`--check` skips `command`/`shell` tasks) |
-| **Delete / replace gate (`patch` mode)** | ✅ Blocks `delete`, `replace`, `forget` | N/A (package/unit diff via `nvd`) | ❌ Not supported by Ansible |
-| **Out-of-band drift detection** | ✅ S3 state `VersionId`/`ETag` fingerprint | ✅ Remote `/run/current-system` vs ledger | ❌ Stateless |
-| **Provenance granularity** | Per resource address (from `apply -json`) | Per host store closure | Per playbook run |
-| **Safe cancellation** | ✅ Graceful `SIGINT` ×1 | ⚠️ Before activation only | ✅ `SIGINT` |
-| **Fenced lease & git ancestry guard** | ✅ | ✅ | ✅ |
+| **Approval binds exact execution** | ✅ Saved `plan.bin` (`sha256` verified) | ⚠️ Preview only: `yuba apply` refuses. The plan hash covers each host's ssh key, address, running system, boot default and candidate | ❌ Preview only (`--check` skips `command`/`shell` tasks) |
+| **Delete / replace gate (`patch` mode)** | ✅ Blocks `delete`, `replace`, `forget` | N/A (the plan lists packages, unit files and other files that differ, by store path name) | ❌ Not supported by Ansible |
+| **Out-of-band drift detection** | ✅ S3 state `VersionId`/`ETag` fingerprint | ⚠️ On plan only: the candidate is compared with the host's `/run/current-system` and system profile. Nothing is compared with the ledger; an unreadable host is reported as unknown | ❌ Stateless |
+| **Provenance granularity** | Per resource address (from `apply -json`) | None yet (no apply) | Per playbook run |
+| **Safe cancellation** | ✅ Graceful `SIGINT` ×1 | ✅ Nothing to undo (plan only) | ✅ `SIGINT` |
+| **Fenced lease & git ancestry guard** | ✅ | None yet (no apply) | ✅ |
 
 ---
 
@@ -619,7 +625,9 @@ Run `yuba mcp` to expose a **strictly read-only** Model Context Protocol server 
 - [x] OpenTofu adapter (`plan`, `apply` patch gate, `reconcile`, 2-phase `--fast`, `apply -json` partial provenance)
 - [x] Auto-WIP snapshots (`refs/yuba/wip/<stack>`), `gitleaks` gate, `yuba resume`, `yuba wip drop`
 - [x] Remote runner (`yuba runner ssh` + `yuba runner supervise` + `yuba-run@.service` + NixOS module + `yuba runs`)
-- [x] NixOS & Ansible adapters
+- [x] Ansible adapter
+- [x] NixOS preview against the running host
+- [ ] NixOS apply (test activation with a rollback watchdog on the host)
 - [x] Read-only `yuba mcp` server
 - [x] End-to-end integration test suite (ancestry guard, auto-WIP, patch/reconcile gate, out-of-band state drift, phase-split runner)
 - [x] Per-run `TF_ENCRYPTION` plan-file encryption & `yuba-cache-fill` mirror helper unit

@@ -142,6 +142,14 @@ func (o *Orchestrator) RunStacks(ctx context.Context, stackArgs []string, opts O
 		}
 		targets = filtered
 	}
+	// Asked for by name, a preview-only stack is refused before anything runs.
+	if opts.Mode != engine.ModePlan && !opts.Changed && len(stackArgs) > 0 {
+		for _, name := range targets {
+			if engine.PreviewOnly(o.Cfg.Stacks[name].Engine) {
+				return fmt.Errorf("stack %s: %w", name, engine.ErrPreviewOnly)
+			}
+		}
+	}
 	inv.set("selected_count", len(targets))
 	if len(targets) == 0 {
 		inv.set("outcome", "skipped")
@@ -194,6 +202,12 @@ func (o *Orchestrator) RunStacks(ctx context.Context, stackArgs []string, opts O
 			inv.set("selected_count", len(targets))
 			decision(ctx, stName, "selected", reason)
 			fmt.Fprintf(opts.Out, "stack %s: selected after upstream run (%s)\n", stName, reason)
+		}
+		// Picked up by change detection, it must not stop the other stacks.
+		if opts.Mode != engine.ModePlan && engine.PreviewOnly(st.Engine) {
+			decision(ctx, stName, "skipped", "preview only")
+			fmt.Fprintf(opts.Out, "⚠ stack %s: not applied: %v\n", stName, engine.ErrPreviewOnly)
+			continue
 		}
 		var failedDep string
 		for _, dep := range st.DependsOn {
@@ -1225,8 +1239,56 @@ func printSummary(w io.Writer, sum *engine.PlanSummary, viols []engine.GateViola
 	for _, c := range sum.Changes {
 		fmt.Fprintf(w, "  %-14s %s\n", strings.Join(c.Actions, "/"), c.Address)
 	}
+	if sum.Unknown > 0 {
+		fmt.Fprintf(w, "  ⚠ %d target(s) could not be read: their state is unknown\n", sum.Unknown)
+	}
+	for _, h := range sum.Hosts {
+		printHost(w, h)
+	}
 	for _, v := range viols {
 		fmt.Fprintf(w, "  ✗ GATE BLOCKED %s: %s\n", v.Address, v.Reason)
+	}
+}
+
+func printHost(w io.Writer, h engine.HostPlan) {
+	fmt.Fprintf(w, "\nnixos.%s (%s): %s\n", h.Name, h.Address, strings.ToUpper(string(h.Status)))
+	fmt.Fprintf(w, "  candidate:    %s\n", h.Candidate)
+	if h.Status == engine.HostUnknown {
+		fmt.Fprintf(w, "  %s\n", strings.ReplaceAll(h.Reason, "\n", "\n  "))
+		return
+	}
+	fmt.Fprintf(w, "  running:      %s\n", h.Running)
+	fmt.Fprintf(w, "  boot default: %s\n", h.Profile)
+	if h.Running != h.Profile {
+		fmt.Fprintln(w, "  ⚠ the host already differs from its own boot default: a reboot would change it")
+	}
+	if h.Diff == nil {
+		return
+	}
+	printNames(w, "packages", h.Diff.Packages)
+	printNames(w, "unit files", h.Diff.Units)
+	printNames(w, "other files", h.Diff.Files)
+	fmt.Fprintln(w, "  not shown: which units would restart. That needs the closure copied to the host for a dry activation.")
+}
+
+func printNames(w io.Writer, kind string, d engine.NameDiff) {
+	fmt.Fprintf(w, "  %s: %d added, %d removed, %d changed", kind, len(d.Added), len(d.Removed), len(d.Changed))
+	if len(d.Rebuilt) > 0 {
+		fmt.Fprintf(w, ", %d rebuilt at the same version", len(d.Rebuilt))
+	}
+	fmt.Fprintln(w)
+	const limit = 40
+	for _, g := range []struct {
+		sign  string
+		names []string
+	}{{"+", d.Added}, {"-", d.Removed}, {"~", d.Changed}} {
+		for i, n := range g.names {
+			if i == limit {
+				fmt.Fprintf(w, "    %s ... %d more (all are in --json)\n", g.sign, len(g.names)-limit)
+				break
+			}
+			fmt.Fprintf(w, "    %s %s\n", g.sign, n)
+		}
 	}
 }
 

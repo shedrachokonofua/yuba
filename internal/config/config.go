@@ -170,6 +170,26 @@ type GateConfig struct {
 	Protect      []string `yaml:"protect"`
 }
 
+// Host is one NixOS machine: which system it should run, where it is, and the
+// ssh host key that proves the machine at that address is this one.
+type Host struct {
+	Attr    string `yaml:"attr"`    // flake attribute; defaults to the host's name
+	Address string `yaml:"address"` // ssh destination, e.g. root@10.0.0.5
+	HostKey string `yaml:"host_key"`
+}
+
+var hostKeyRe = regexp.MustCompile(`^[a-z0-9@.-]+ [A-Za-z0-9+/]+=*$`)
+
+func (h Host) validate() error {
+	if h.Address == "" || strings.HasPrefix(h.Address, "-") || strings.ContainsAny(h.Address, " \t\n") {
+		return fmt.Errorf("address must be an ssh destination (got %q)", h.Address)
+	}
+	if !hostKeyRe.MatchString(h.HostKey) {
+		return errors.New("host_key must be the host's public ssh key: \"<type> <base64>\"")
+	}
+	return nil
+}
+
 type StackConfig struct {
 	Engine        string            `yaml:"engine"` // tofu | nixos | ansible
 	Dir           string            `yaml:"dir"`
@@ -177,7 +197,8 @@ type StackConfig struct {
 	StateKey      string            `yaml:"state_key"`
 	BackendConfig map[string]string `yaml:"backend_config"`
 	Flake         string            `yaml:"flake"`
-	Targets       []string          `yaml:"targets"`
+	BuildStore    string            `yaml:"build_store"`
+	Hosts         map[string]Host   `yaml:"hosts"`
 	Playbook      string            `yaml:"playbook"`
 	Inventory     string            `yaml:"inventory"`
 	DependsOn     []string          `yaml:"depends_on"`
@@ -391,6 +412,14 @@ func (c *Config) Validate() error {
 		case "nixos":
 			if st.Flake == "" {
 				return fmt.Errorf("stack %q (nixos): flake is required", name)
+			}
+			if len(st.Hosts) == 0 {
+				return fmt.Errorf("stack %q (nixos): at least one host is required", name)
+			}
+			for hn, h := range st.Hosts {
+				if err := h.validate(); err != nil {
+					return fmt.Errorf("stack %q host %q: %w", name, hn, err)
+				}
 			}
 		case "ansible":
 			if st.Playbook == "" {

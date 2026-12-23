@@ -20,7 +20,7 @@ const (
 )
 
 // PlanArtifact is an engine-specific handle bound to the exact reviewed preview
-// (saved plan.bin for tofu, built store path for nixos, playbook preview for ansible).
+// (saved plan.bin for tofu, host baselines and built systems for nixos, playbook preview for ansible).
 type PlanArtifact struct {
 	FullRefresh     bool   // full, refreshed plan with no opaque CLI overrides
 	Cleanup         func() `json:"-"`
@@ -29,7 +29,6 @@ type PlanArtifact struct {
 	EngineVersion   string
 	Targeted        bool
 	TargetAddresses []string
-	StorePaths      map[string]string // nixos target -> /nix/store/...
 }
 
 // PlanSummary is ALWAYS redacted—zero secret attribute values ever cross this boundary.
@@ -39,12 +38,14 @@ type PlanSummary struct {
 	Destroy          int                     `json:"destroy"`
 	Replace          int                     `json:"replace"`
 	Forget           int                     `json:"forget"`
+	Unknown          int                     `json:"unknown,omitempty"` // targets whose live state could not be read
 	HasStructural    bool                    `json:"has_structural"`
 	HasOutputChanges bool                    `json:"has_output_changes,omitempty"`
 	StructuralWhy    []string                `json:"structural_reasons,omitempty"`
 	Changes          []ledger.RedactedChange `json:"changes,omitempty"`
 	PlanSHA256       string                  `json:"plan_sha256,omitempty"`
-	PreviewOnly      bool                    `json:"preview_only,omitempty"` // true for Ansible
+	PreviewOnly      bool                    `json:"preview_only,omitempty"` // true for Ansible and NixOS
+	Hosts            []HostPlan              `json:"hosts,omitempty"`        // NixOS only
 }
 
 // IsNoOp reports whether the plan makes zero resource, structural, or output changes.
@@ -52,7 +53,7 @@ func (s *PlanSummary) IsNoOp() bool {
 	if s == nil {
 		return true
 	}
-	return s.Add == 0 && s.Change == 0 && s.Destroy == 0 && s.Replace == 0 && s.Forget == 0 && len(s.Changes) == 0 && !s.HasOutputChanges && !s.HasStructural
+	return s.Add == 0 && s.Change == 0 && s.Destroy == 0 && s.Replace == 0 && s.Forget == 0 && s.Unknown == 0 && len(s.Changes) == 0 && !s.HasOutputChanges && !s.HasStructural
 }
 
 type PlanOptions struct {

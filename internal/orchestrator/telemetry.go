@@ -78,7 +78,7 @@ func (a *activity) plan(s *engine.PlanSummary, violations int) {
 	if a == nil || s == nil {
 		return
 	}
-	maps.Copy(a.Data, fields{"add": s.Add, "change": s.Change, "destroy": s.Destroy, "replace": s.Replace, "forget": s.Forget, "outputs": s.HasOutputChanges, "structural": s.HasStructural, "noop": s.IsNoOp(), "violations": violations, "plan_hash": s.PlanSHA256})
+	maps.Copy(a.Data, fields{"add": s.Add, "change": s.Change, "destroy": s.Destroy, "replace": s.Replace, "forget": s.Forget, "unknown": s.Unknown, "outputs": s.HasOutputChanges, "structural": s.HasStructural, "noop": s.IsNoOp(), "violations": violations, "plan_hash": s.PlanSHA256})
 }
 func (a *activity) finish(err error) {
 	if a == nil {

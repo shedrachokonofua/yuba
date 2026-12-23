@@ -146,3 +146,30 @@ func TestStackMatchesNestedDirs(t *testing.T) {
 		t.Fatalf("DetectStacks(nested cwd) = %v, %v; want [k8s-apps]", got, err)
 	}
 }
+
+func TestNixOSHostsNeedAnAddressAndAHostKey(t *testing.T) {
+	key := "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA"
+	load := func(hosts string) error {
+		p := filepath.Join(t.TempDir(), "yuba.yml")
+		yml := "version: 1\nrepo_id: acme\nledger: { backend: s3, bucket: b }\nstacks:\n  hosts:\n    engine: nixos\n    flake: \".#nixosConfigurations\"\n    hosts: " + hosts + "\n"
+		if err := os.WriteFile(p, []byte(yml), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, err := Load(p, "")
+		return err
+	}
+	if err := load("{ web: { address: root@10.0.0.5, host_key: " + key + " } }"); err != nil {
+		t.Fatal(err)
+	}
+	for name, hosts := range map[string]string{
+		"no hosts":          "{}",
+		"no address":        "{ web: { host_key: " + key + " } }",
+		"option as address": "{ web: { address: -oProxyCommand=x, host_key: " + key + " } }",
+		"no host key":       "{ web: { address: root@10.0.0.5 } }",
+		"two host keys":     "{ web: { address: root@10.0.0.5, host_key: \"" + key + "\\n* " + key + "\" } }",
+	} {
+		if err := load(hosts); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+}

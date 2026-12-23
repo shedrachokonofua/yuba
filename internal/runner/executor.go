@@ -66,6 +66,9 @@ func (e *RealExecutor) RunPlan(ctx context.Context, req *SubmitMsg, out io.Write
 	if st.Run == "local" {
 		return nil, nil, nil, fmt.Errorf("stack %q is marked run: local; refusing remote execution", req.Stack)
 	}
+	if req.Mode != engine.ModePlan && engine.PreviewOnly(st.Engine) {
+		return nil, nil, nil, engine.ErrPreviewOnly
+	}
 	adp, err := engine.New(st.Engine)
 	if err != nil {
 		return nil, nil, nil, err
