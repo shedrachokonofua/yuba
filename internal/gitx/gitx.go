@@ -113,24 +113,28 @@ func (r *Repo) DiffFilesBetween(ctx context.Context, baseSHA, headSHA string) ([
 }
 
 // ChangedFiles returns repo-relative files modified between baseSHA and the current working tree
-// (including untracked non-ignored files).
+// (including untracked non-ignored files). A failure is never reported as "no changes".
 func (r *Repo) ChangedFiles(ctx context.Context, baseSHA string) ([]string, error) {
 	seen := map[string]bool{}
-	if baseSHA != "" {
-		if out, err := r.run(ctx, nil, "diff", "--name-only", baseSHA); err == nil && out != "" {
-			for _, f := range strings.Split(out, "\n") {
-				if f = strings.TrimSpace(f); f != "" {
-					seen[f] = true
-				}
-			}
+	list := func(args ...string) error {
+		out, err := r.run(ctx, nil, args...)
+		if err != nil {
+			return fmt.Errorf("list changed files: %w", err)
 		}
-	}
-	if out, err := r.run(ctx, nil, "ls-files", "--others", "--exclude-standard"); err == nil && out != "" {
 		for _, f := range strings.Split(out, "\n") {
 			if f = strings.TrimSpace(f); f != "" {
 				seen[f] = true
 			}
 		}
+		return nil
+	}
+	if baseSHA != "" {
+		if err := list("diff", "--name-only", baseSHA, "--"); err != nil {
+			return nil, err
+		}
+	}
+	if err := list("ls-files", "--others", "--exclude-standard"); err != nil {
+		return nil, err
 	}
 	res := make([]string, 0, len(seen))
 	for f := range seen {

@@ -128,9 +128,13 @@ func (o *Orchestrator) RunStacks(ctx context.Context, stackArgs []string, opts O
 		targets, err = o.SelectChangedStacks(ctx, stackArgs, opts.SkipLocal, opts.Out)
 	} else if len(stackArgs) > 0 {
 		targets, err = o.Cfg.ResolveOrder(stackArgs)
+	} else if name := o.Cfg.StackAt(cwd); name != "" {
+		targets = []string{name}
 	} else {
-		changed, _ := o.Repo.ChangedFiles(ctx, o.Cfg.Git.Remote+"/"+o.Cfg.Git.Mainline)
-		targets, err = o.Cfg.DetectStacks(cwd, changed)
+		var changed []string
+		if changed, err = o.Repo.ChangedFiles(ctx, o.Cfg.Git.Remote+"/"+o.Cfg.Git.Mainline); err == nil {
+			targets, err = o.Cfg.DetectStacks(cwd, changed)
+		}
 	}
 	if err != nil {
 		return err
@@ -374,7 +378,9 @@ func (o *Orchestrator) SelectChangedStacks(ctx context.Context, stackArgs []stri
 	}
 	var dirtyFiles []string
 	if dirty {
-		dirtyFiles, _ = o.Repo.ChangedFiles(ctx, headSHA)
+		if dirtyFiles, err = o.Repo.ChangedFiles(ctx, headSHA); err != nil {
+			return nil, err
+		}
 	}
 
 	var selected []string
@@ -592,7 +598,9 @@ func (o *Orchestrator) runOneStack(ctx context.Context, stackName string, opts O
 		if opts.Changed {
 			var dirtyFiles []string
 			if dirty {
-				dirtyFiles, _ = o.Repo.ChangedFiles(ctx, headSHA)
+				if dirtyFiles, err = o.Repo.ChangedFiles(ctx, headSHA); err != nil {
+					return err
+				}
 			}
 			needs, reason, nerr := o.stackNeedsRun(ctx, stackName, headSHA, dirty, dirtyFiles)
 			if nerr != nil {
@@ -718,7 +726,9 @@ func (o *Orchestrator) runOneStack(ctx context.Context, stackName string, opts O
 
 	var dirtyFiles []string
 	if dirty {
-		dirtyFiles, _ = o.Repo.ChangedFiles(ctx, headSHA)
+		if dirtyFiles, err = o.Repo.ChangedFiles(ctx, headSHA); err != nil {
+			return err
+		}
 	}
 
 	// Local execution path (snapshot published under lease after re-validating guards).

@@ -54,3 +54,44 @@ func TestBareRunRefusesUnmatchedFiles(t *testing.T) {
 		}
 	}
 }
+
+func TestBareRunRefusesWhenGitCannotCompare(t *testing.T) {
+	ctx := context.Background()
+	repo := t.TempDir()
+	gitCmd(t, repo, "init", "-b", "main")
+	gitCmd(t, repo, "commit", "--allow-empty", "-m", "v1")
+	g := gitx.Open(repo)
+	// origin/main was never fetched.
+	if files, err := g.ChangedFiles(ctx, "origin/main"); err == nil || files != nil {
+		t.Fatalf("failed diff passed for no changes: %v %v", files, err)
+	}
+	if files, err := g.ChangedFiles(ctx, "HEAD"); err != nil || len(files) != 0 {
+		t.Fatalf("clean tree: %v %v", files, err)
+	}
+	o := &Orchestrator{Store: ledger.NewMemoryStore(), Repo: g, Cfg: &config.Config{
+		Version: 1, RepoID: "acme", RepoRoot: repo,
+		Ledger: config.LedgerConfig{Backend: "s3", Bucket: "b"},
+		Git:    config.GitConfig{Remote: "origin", Mainline: "main"},
+		Stacks: map[string]config.StackConfig{"app": {Engine: "tofu", Dir: "app"}},
+	}}
+	var out bytes.Buffer
+	err := o.RunStacks(ctx, nil, Options{Mode: engine.ModePlan, ForceLocal: true, Out: &out})
+	if err == nil || !strings.Contains(err.Error(), "list changed files") || strings.Contains(out.String(), "stack: app") {
+		t.Fatalf("%v\n%s", err, out.String())
+	}
+	// Inside a stack directory the comparison is not needed.
+	if err := os.Mkdir(filepath.Join(repo, "app"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(filepath.Join(repo, "app"))
+	if o.Cfg.RepoRoot, err = filepath.EvalSymlinks(repo); err != nil {
+		t.Fatal(err)
+	}
+	if cwd, _ := os.Getwd(); o.Cfg.StackAt(cwd) == "" {
+		o.Cfg.RepoRoot = repo
+	}
+	err = o.RunStacks(ctx, nil, Options{Mode: engine.ModePlan, ForceLocal: true, Out: &out})
+	if err != nil && strings.Contains(err.Error(), "list changed files") || !strings.Contains(out.String(), "app") {
+		t.Fatalf("%v\n%s", err, out.String())
+	}
+}

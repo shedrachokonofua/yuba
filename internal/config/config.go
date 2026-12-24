@@ -611,30 +611,37 @@ func (c *Config) StackMatchesAny(stackName string, files []string) bool {
 	return false
 }
 
+// StackAt returns the most specific stack whose directory contains cwd, or "".
+func (c *Config) StackAt(cwd string) string {
+	rel, err := filepath.Rel(c.RepoRoot, cwd)
+	if err != nil || rel == "." || strings.HasPrefix(rel, "..") {
+		return ""
+	}
+	relSlash := filepath.ToSlash(rel)
+	bestName := ""
+	bestLen := -1
+	for _, name := range c.StackNames() {
+		st := c.Stacks[name]
+		if st.Dir == "" {
+			continue
+		}
+		stDir := filepath.ToSlash(filepath.Clean(st.Dir))
+		if (relSlash == stDir || strings.HasPrefix(relSlash, stDir+"/")) && len(stDir) > bestLen {
+			bestName = name
+			bestLen = len(stDir)
+		}
+	}
+	return bestName
+}
+
 // ErrUnmatchedFiles refuses to guess which stacks a change affects.
 var ErrUnmatchedFiles = errors.New("cannot infer stacks, no stack watches these changed files")
 
 // DetectStacks infers stacks from cwd (if inside a stack dir) or changed repo-relative file paths.
 // A changed file that no stack watches could affect any of them, so the caller must choose.
 func (c *Config) DetectStacks(cwd string, changedFiles []string) ([]string, error) {
-	if rel, err := filepath.Rel(c.RepoRoot, cwd); err == nil && rel != "." && !strings.HasPrefix(rel, "..") {
-		relSlash := filepath.ToSlash(rel)
-		bestName := ""
-		bestLen := -1
-		for _, name := range c.StackNames() {
-			st := c.Stacks[name]
-			if st.Dir == "" {
-				continue
-			}
-			stDir := filepath.ToSlash(filepath.Clean(st.Dir))
-			if (relSlash == stDir || strings.HasPrefix(relSlash, stDir+"/")) && len(stDir) > bestLen {
-				bestName = name
-				bestLen = len(stDir)
-			}
-		}
-		if bestName != "" {
-			return []string{bestName}, nil
-		}
+	if name := c.StackAt(cwd); name != "" {
+		return []string{name}, nil
 	}
 
 	if len(changedFiles) == 0 {
