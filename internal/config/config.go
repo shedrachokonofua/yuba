@@ -214,6 +214,7 @@ type StackConfig struct {
 	MaxDuration   string            `yaml:"max_duration"`
 	Gate          GateConfig        `yaml:"gate"`
 	Hooks         HooksConfig       `yaml:"hooks"`
+	VyOS          *VyOS             `yaml:"vyos"`
 }
 
 // PreviewOnly keeps each new target gated until its apply path is enabled.
@@ -411,7 +412,14 @@ func (c *Config) Validate() error {
 		}
 	}
 	for name, st := range c.Stacks {
+		if st.VyOS != nil && st.Engine != "vyos" {
+			return fmt.Errorf("stack %q: vyos settings require engine vyos", name)
+		}
 		switch st.Engine {
+		case "vyos":
+			if err := st.VyOS.Validate(); err != nil {
+				return fmt.Errorf("stack %q (vyos): %w", name, err)
+			}
 		case "tofu":
 			if st.Dir == "" {
 				return fmt.Errorf("stack %q (tofu): dir is required", name)
