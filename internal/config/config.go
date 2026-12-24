@@ -177,12 +177,14 @@ type Host struct {
 	Attr    string   `yaml:"attr"`    // flake attribute; defaults to the host's name
 	Address string   `yaml:"address"` // ssh destination, e.g. root@10.0.0.5
 	HostKey string   `yaml:"host_key"`
+	Port    uint16   `yaml:"port"` // Defaults to the OpenSSH port (22).
 }
 
 var hostKeyRe = regexp.MustCompile(`^[a-z0-9@.-]+ [A-Za-z0-9+/]+=*$`)
 
-func (h Host) validate() error {
-	if h.Address == "" || strings.HasPrefix(h.Address, "-") || strings.ContainsAny(h.Address, " \t\n") {
+// ValidateSSH checks the SSH destination before constructing a known_hosts file.
+func (h Host) ValidateSSH() error {
+	if h.Address == "" || strings.HasPrefix(h.Address, "-") || strings.ContainsAny(h.Address, " \t\n\r\x00") {
 		return fmt.Errorf("address must be an ssh destination (got %q)", h.Address)
 	}
 	if !hostKeyRe.MatchString(h.HostKey) {
@@ -419,7 +421,7 @@ func (c *Config) Validate() error {
 				return fmt.Errorf("stack %q (nixos): at least one host is required", name)
 			}
 			for hn, h := range st.Hosts {
-				if err := h.validate(); err != nil {
+				if err := h.ValidateSSH(); err != nil {
 					return fmt.Errorf("stack %q host %q: %w", name, hn, err)
 				}
 			}

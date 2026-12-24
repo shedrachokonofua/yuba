@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
@@ -246,34 +245,11 @@ nix-store --query --requisites "$running"
 func readHost(ctx context.Context, h config.Host, env []string) (*liveHost, error) {
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
-	tmp, err := os.MkdirTemp("", "yuba-ssh-*")
+	stdout, err := pinnedSSH(ctx, h, env, "sh -s", readScript)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("read host: %w", err)
 	}
-	defer os.RemoveAll(tmp)
-	known := filepath.Join(tmp, "known_hosts")
-	if err := os.WriteFile(known, []byte("yuba-host "+h.HostKey+"\n"), 0o600); err != nil {
-		return nil, err
-	}
-	args := []string{"-T"}
-	for _, o := range []string{
-		"BatchMode=yes", "ConnectTimeout=10", "ServerAliveInterval=10", "ServerAliveCountMax=3",
-		"ControlMaster=no", "ControlPath=none", "ForwardAgent=no", "ClearAllForwardings=yes",
-		"StrictHostKeyChecking=yes", "HostKeyAlias=yuba-host", "UpdateHostKeys=no",
-		"UserKnownHostsFile=" + known, "GlobalKnownHostsFile=/dev/null",
-	} {
-		args = append(args, "-o", o)
-	}
-	cmd := exec.CommandContext(ctx, "ssh", append(args, "--", h.Address, "sh -s")...)
-	cmd.Env = env
-	cmd.Stdin = strings.NewReader(readScript)
-	cmd.WaitDelay = 5 * time.Second
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &stdout, &stderr
-	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("read host: %w: %s", err, strings.TrimSpace(stderr.String()))
-	}
-	lines := strings.Fields(stdout.String())
+	lines := strings.Fields(string(stdout))
 	if len(lines) < 3 || !storePath.MatchString(lines[0]) || !storePath.MatchString(lines[1]) {
 		return nil, errors.New("read host: it did not report a NixOS system")
 	}
