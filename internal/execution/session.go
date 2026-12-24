@@ -113,7 +113,7 @@ func (s *Session) Open() error {
 	}
 	s.postApplyDue = h.PostApplyDue
 	if h.PendingAudit != nil {
-		return s.flush(h.PendingAudit)
+		return s.flush(s.Guard.Context, h.PendingAudit)
 	}
 	return nil
 }
@@ -171,14 +171,21 @@ func (s *Session) requireUpstream(st *config.StackConfig, stacks map[string]conf
 	return nil
 }
 
-func (s *Session) flush(r *ledger.RunRecord) error {
-	ctx := s.Guard.Context
-	if r.Stack != s.Record.Stack {
-		return ErrAudit
+func (s *Session) flush(ctx context.Context, r *ledger.RunRecord) error {
+	tag, err := flush(ctx, s.Store, s.Record.Stack, s.Guard.Lease.Fence, r)
+	if err == nil {
+		s.Proof.Heads[r.Stack] = tag
 	}
-	err := s.Store.PutRunRecord(ctx, r.Stack, r)
+	return err
+}
+
+func flush(ctx context.Context, store ledger.Store, stack string, fence uint64, r *ledger.RunRecord) (string, error) {
+	if r.Stack != stack {
+		return "", ErrAudit
+	}
+	err := store.PutRunRecord(ctx, r.Stack, r)
 	if errors.Is(err, ledger.ErrCASConflict) {
-		old, getErr := s.Store.GetRunRecord(ctx, r.Stack, r.RunID)
+		old, getErr := store.GetRunRecord(ctx, r.Stack, r.RunID)
 		if getErr == nil {
 			a, _ := json.Marshal(old)
 			b, _ := json.Marshal(r)
@@ -188,9 +195,9 @@ func (s *Session) flush(r *ledger.RunRecord) error {
 		}
 	}
 	if err != nil {
-		return fmt.Errorf("%w for %s: %w", ErrAudit, r.RunID, err)
+		return "", fmt.Errorf("%w for %s: %w", ErrAudit, r.RunID, err)
 	}
-	_, tag, err := ledger.WriteHeadFenced(ctx, s.Store, r.Stack, s.Guard.Lease.Fence, func(h *ledger.Head) error {
+	_, tag, err := ledger.WriteHeadFenced(ctx, store, r.Stack, fence, func(h *ledger.Head) error {
 		if h.PendingAudit == nil || h.PendingAudit.RunID != r.RunID {
 			return ErrChanged
 		}
@@ -198,10 +205,9 @@ func (s *Session) flush(r *ledger.RunRecord) error {
 		return nil
 	})
 	if err != nil {
-		return fmt.Errorf("%w for %s: %w", ErrAudit, r.RunID, err)
+		return "", fmt.Errorf("%w for %s: %w", ErrAudit, r.RunID, err)
 	}
-	s.Proof.Heads[r.Stack] = tag
-	return nil
+	return tag, nil
 }
 
 func (s *Session) Planned(art *engine.PlanArtifact, summary *engine.PlanSummary) {
@@ -247,6 +253,10 @@ func (s *Session) Begin(approver ledger.Actor) error {
 
 // Finish persists the outcome and a replayable receipt in the same CAS.
 // A failed CAS leaves the original intent intact. Never retry the engine here.
+//
+// A cancelled run closes itself only after a verified rollback, where nothing
+// is left to inspect. Success is not enough: its hooks never ran, and a
+// cancelled run may not advance the converged revision.
 func (s *Session) Finish(res *engine.ApplyResult, applyErr error, noop bool) error {
 	if noop && s.postApplyDue {
 		return ErrPostApply
@@ -256,10 +266,15 @@ func (s *Session) Finish(res *engine.ApplyResult, applyErr error, noop bool) err
 			return err
 		}
 	}
-	if err := s.Guard.Check(); err != nil {
+	ctx := s.Guard.Context
+	if errors.Is(applyErr, engine.ErrRolledBack) {
+		var err error
+		if ctx, err = s.Guard.Owned(); err != nil {
+			return errors.Join(applyErr, err)
+		}
+	} else if err := s.Guard.Check(); err != nil {
 		return errors.Join(applyErr, err)
 	}
-	ctx := s.Guard.Context
 	r := &s.Record
 	r.FinishedAt = time.Now().UTC()
 	r.Status, r.Outcome = "SUCCEEDED", "applied"
@@ -360,7 +375,7 @@ func (s *Session) Finish(res *engine.ApplyResult, applyErr error, noop bool) err
 	if err != nil {
 		return errors.Join(applyErr, fmt.Errorf("finalize ledger head: %w", err))
 	}
-	return errors.Join(applyErr, s.flush(r))
+	return errors.Join(applyErr, s.flush(ctx, r))
 }
 
 // Reason maps failures to a bounded label set, never provider diagnostics.

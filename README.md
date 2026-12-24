@@ -151,7 +151,7 @@ Every operational verb takes an **optional positional `[stack]`**. Omit it and `
 | `yuba runs [list\|show\|tail\|approve\|cancel]` | Inspect, re-attach byte-exact, approve from another machine, or gracefully cancel remote runs. |
 | `yuba mcp` | Start the read-only Model Context Protocol server for AI coding agents. |
 | `yuba doctor` | Verify S3 conditional PUT support (`If-Match` 412 probe), lockfile platforms, runner reachability, and mirror safety. |
-| `yuba ledger repair [stack]` | Reconcile ledger pointers after a break-glass raw `tofu` apply. |
+| `yuba ledger repair [stack]` | Accept the inspected live state after a break-glass raw `tofu` apply or an interrupted run. Keeps the interrupted run's receipts. |
 
 ---
 
@@ -326,7 +326,7 @@ stateDiagram-v2
 Sending `SIGTERM` to the whole cgroup kills OpenTofu and all provider plugins simultaneously, risking corrupted or stranded state. Instead:
 
 - `yuba runs cancel <id>` — supervisor sends **one `SIGINT`** to OpenTofu (graceful stop, persists completed state).
-  A NixOS apply stops too: the host rolls back, or keeps a promotion it already finished, and the run records which. Its intent stays open until `yuba ledger repair`.
+  A NixOS apply stops too: the host rolls back, or keeps a promotion it already finished, and the run records which. A verified rollback closes the run as failed.
 - `yuba runs cancel --force <id>` — sends a **second `SIGINT`**.
 - `yuba runs cancel --kill <id>` — runs `systemctl stop` (`KillMode=mixed` escalates to `SIGKILL` only after `TimeoutStopSec`).
 
@@ -637,7 +637,11 @@ Run `yuba mcp` to expose a **strictly read-only** Model Context Protocol server 
 
 Local and SSH mutations pin the ledger versions of the selected stack and its dependencies. Yuba validates those versions after acquiring the lease and again before writing an apply intent. A lost lease cancels execution. Approval expiry and cancellation release the lease and remove temporary plans. OpenTofu waits up to 30 seconds for its own state lock. Yuba never force-unlocks it. Remote mutations require a runner advertising fenced execution support.
 
-A successful head update carries a pending copy of the redacted run record. The next guarded execution can finish an interrupted audit write, including an already written identical record. An unresolved apply intent blocks further mutation. Inspect the runner and the real state before explicitly repairing a ledger. A repair of an interrupted intent leaves verification due.
+A successful head update carries a pending copy of the redacted run record. The next guarded execution can finish an interrupted audit write, including an already written identical record. An unresolved apply intent blocks further mutation. Inspect the runner and the real state before explicitly repairing a ledger. A repair of an interrupted intent leaves verification due. It moves the intent's receipts into an immutable run record with outcome `unknown`, shown by `yuba runs list <stack>`. If the write stops halfway, repeating the repair or the next guarded run finishes it.
+
+A cancelled run closes itself only when the host was observed back on its previous system. Every other cancelled apply keeps its intent until `yuba ledger repair`, because Yuba cannot tell what a person would have to check: an OpenTofu process may have been killed before saving state, a database or router command may have landed without a reply, a degraded rollback has failed units, and a completed change never ran its `post_apply` hooks.
+
+New goose migrations wait while the checkout differs from the applied revision of their NixOS stack in a file that stack watches, even when only the goose stack is named. A goose plan without migrations still verifies the database. A NixOS stack without `watch` or `dir` has no files to compare, so declare them.
 
 Use `yuba runs history` for the last 20 mutating invocations and `yuba runs history <invocation-id>` for one. Invocation IDs match telemetry trace IDs. Summaries live under `_invocations/runs/` and record the client's final observation. A disconnect can leave a remote result unknown. Check `yuba runs show <run-id>` and `yuba runs list <stack>` for the authoritative result. A client that exits abruptly may leave no final summary.
 

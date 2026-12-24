@@ -18,6 +18,10 @@ var ErrOutcomeUnknown = errors.New("outcome unknown, inspect the target and then
 // current, complete verification in the ledger.
 var ErrUnverifiedHost = errors.New("NixOS generation is not verified")
 
+// ErrRolledBack marks a failed change whose target was observed back on its
+// previous state, without new failures.
+var ErrRolledBack = errors.New("rolled back and verified")
+
 // verifiedHost is one entry of the host set digest. System stays last: the
 // Goose launch script appends the path it observes to the rest of the entry.
 type verifiedHost struct {

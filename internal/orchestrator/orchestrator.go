@@ -247,6 +247,11 @@ func (o *Orchestrator) RunStacks(ctx context.Context, stackArgs []string, opts O
 			return err
 		}
 		if err := o.runOneStack(ctx, stName, opts); err != nil {
+			if errors.Is(err, ErrUpstreamDeferred) {
+				fmt.Fprintf(opts.Out, "⚠ stack %s: %v\n", stName, err)
+				waiting = append(waiting, stName)
+				continue
+			}
 			if opts.DeferWIP && errors.Is(err, ErrWIPDeferred) && !errors.Is(err, ErrWIPExpired) {
 				fmt.Fprintf(opts.Out, "⚠ stack %s: deferred (--defer-wip): %v\n", stName, err)
 				deferredWIP = append(deferredWIP, stName)
@@ -306,6 +311,43 @@ func (o *Orchestrator) upstreamHeld(ctx context.Context, name, headSHA string, d
 		return "", err
 	}
 	return "was skipped with work waiting (" + reason + ")", nil
+}
+
+// migrationHeld refuses new migrations while this checkout holds NixOS changes
+// that the verified host does not run. A plan without migrations only reads
+// back the database, so it stays available on its own.
+func (o *Orchestrator) migrationHeld(ctx context.Context, st config.StackConfig, sum *engine.PlanSummary, headSHA string, actor ledger.Actor) error {
+	if st.Engine != "goose" || sum.IsNoOp() {
+		return nil
+	}
+	name := st.Goose.ActivationStack
+	head, _, err := o.Store.GetHead(ctx, name)
+	if err != nil {
+		return fmt.Errorf("read upstream %s: %w", name, err)
+	}
+	applied := head.ConvergedSHA()
+	if head.WIP != nil {
+		// Another worktree's WIP passed the guards only because the host runs
+		// the same generation as mainline.
+		applied = head.LastMainlineSHA
+		if sameWorktree(head.WIP.Holder, actor) {
+			applied = head.WIP.SnapshotSHA
+		}
+	}
+	tree, err := o.Repo.WorktreeTree(ctx, headSHA)
+	if err != nil {
+		return err
+	}
+	files, err := o.Repo.DiffFilesBetween(ctx, applied, tree)
+	if err != nil {
+		return fmt.Errorf("%w: cannot compare %s with its applied revision %q", ErrUpstreamDeferred, name, shortSHA(applied))
+	}
+	for _, f := range files {
+		if o.Cfg.StackMatchesFile(name, f) {
+			return fmt.Errorf("%w: %s differs from its applied revision %s (%s)", ErrUpstreamDeferred, name, shortSHA(applied), f)
+		}
+	}
+	return nil
 }
 
 // SelectChangedStacks inspects each stack's S3 ledger head against HEAD (and working tree if dirty)
@@ -1044,6 +1086,10 @@ func (o *Orchestrator) runLocal(
 		cleanupPlanCreds()
 		return nil
 	}
+	if err := o.migrationHeld(ctx, st, sum, headSHA, actor); err != nil {
+		cleanupPlanCreds()
+		return err
+	}
 	session.Planned(art, sum)
 	if session.SkipApply() {
 		// Record verified no-op convergence in the ledger so --changed stops re-planning this stack.
@@ -1216,6 +1262,10 @@ func (o *Orchestrator) runRemote(
 	}
 	if gotSummary == nil || len(gotSummary.Violations) > 0 {
 		return errors.New("remote plan blocked by gate")
+	}
+	if err := o.migrationHeld(ctx, st, gotSummary.Summary, headSHA, actor); err != nil {
+		_, cancelErr := client.Cancel(ctx, runID, "graceful")
+		return errors.Join(err, cancelErr)
 	}
 
 	if !opts.AutoApprove && o.Cfg.Defaults.Approval != "auto" {

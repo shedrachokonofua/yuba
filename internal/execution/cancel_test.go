@@ -125,3 +125,51 @@ func TestMissingHooksOpenNoIntent(t *testing.T) {
 		t.Fatalf("head %+v", h)
 	}
 }
+
+func TestCancelledRunClosesOnlyAfterVerifiedRollback(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		err    error
+		closed bool
+	}{
+		{"rolled back", fmt.Errorf("nixos.db: %w", errors.Join(context.Canceled, engine.ErrRolledBack)), true},
+		{"stopped", context.Canceled, false},
+		{"unknown", errors.Join(context.Canceled, engine.ErrOutcomeUnknown), false},
+		{"finished", nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := ledger.NewMemoryStore()
+			proof, err := Capture(context.Background(), store, "app", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			l, tag, err := store.AcquireLease(context.Background(), "app", "run", ledger.Actor{}, time.Minute)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			s := &Session{Store: store, Proof: proof, Guard: ledger.Keep(ctx, store, l, tag, time.Minute),
+				Record: ledger.RunRecord{Stack: "app", RunID: "run", Mode: "patch", Engine: "nixos", BaseSHA: "abc"}}
+			defer s.Guard.Close()
+			if err := s.Open(); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.Begin(ledger.Actor{}); err != nil {
+				t.Fatal(err)
+			}
+			host := &effect{apply: func(engine.ApplyOptions) error { cancel(); return tc.err }}
+			if _, err := s.Apply(host, config.StackConfig{Engine: "nixos"}, nil, engine.ApplyOptions{}, nil); err == nil {
+				t.Fatal("cancelled run succeeded")
+			}
+			h, _, _ := store.GetHead(context.Background(), "app")
+			record, _ := store.GetRunRecord(context.Background(), "app", "run")
+			if (h.Intent == nil) != tc.closed || (record != nil) != tc.closed || h.LastConvergedSHA != "" {
+				t.Fatalf("head %+v record %+v", h, record)
+			}
+			if tc.closed && (record.Status != "FAILED" || record.Reason != "cancelled" || h.RecoveryDebt == "" || h.PendingAudit != nil) {
+				t.Fatalf("head %+v record %+v", h, record)
+			}
+		})
+	}
+}

@@ -164,6 +164,7 @@ type RunRecord struct {
 	Runner           string           `json:"runner"` // "local" | runner name
 	Actor            Actor            `json:"actor"`
 	ApprovedBy       *Actor           `json:"approved_by,omitempty"`
+	RepairedBy       *Actor           `json:"repaired_by,omitempty"` // closed by ledger repair, not by its own run
 	Fence            uint64           `json:"fence"`
 	BaseSHA          string           `json:"base_sha"`
 	TreeID           string           `json:"tree_id,omitempty"`

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -17,6 +18,7 @@ import (
 	"github.com/shedrachokonofua/yuba/internal/config"
 	"github.com/shedrachokonofua/yuba/internal/creds"
 	"github.com/shedrachokonofua/yuba/internal/engine"
+	"github.com/shedrachokonofua/yuba/internal/execution"
 	"github.com/shedrachokonofua/yuba/internal/gitx"
 	"github.com/shedrachokonofua/yuba/internal/ledger"
 	"github.com/shedrachokonofua/yuba/internal/mcp"
@@ -538,7 +540,16 @@ stacks:
 				fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s/%s\t%s\t%s\t%s\t%s\t%s\n",
 					r.RunID, r.Mode, r.Status, short(r.BaseSHA), r.Actor.Host, r.Actor.Worktree, r.FinishedAt.Format(time.RFC3339), r.Outcome, r.Reason, r.InvocationID, r.CIJob)
 			}
-			return tw.Flush()
+			if err := tw.Flush(); err != nil {
+				return err
+			}
+			for _, r := range recs {
+				if r.Status != "SUCCEEDED" && len(r.Receipts) > 0 {
+					fmt.Fprintf(cmd.OutOrStdout(), "\nreceipts of %s:\n", r.RunID)
+					printReceipts(cmd.OutOrStdout(), r.Receipts)
+				}
+			}
+			return nil
 		},
 	})
 	runsCmd.AddCommand(&cobra.Command{
@@ -718,7 +729,7 @@ stacks:
 	ledgerCmd := &cobra.Command{Use: "ledger", Short: "Ledger maintenance commands"}
 	ledgerCmd.AddCommand(&cobra.Command{
 		Use:   "repair <stack>",
-		Short: "Resync ledger pointers after a break-glass raw tofu apply",
+		Short: "Accept inspected live state after a break-glass apply or an interrupted run (keeps its receipts)",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) (result error) {
 			cfg, store, repo, err := loadAll(cmd.Context())
@@ -739,22 +750,11 @@ stacks:
 				}
 				liveFP, _ = store.HeadObjectFingerprint(cmd.Context(), sb, st.StateKey)
 			}
-			_, _, err = ledger.WriteHeadFenced(cmd.Context(), store, args[0], 0, func(h *ledger.Head) error {
-				if h.PendingAudit != nil {
-					return fmt.Errorf("pending audit for %s must be persisted first", h.PendingAudit.RunID)
-				}
-				if h.Intent != nil {
-					h.RecoveryDebt = fmt.Sprintf("interrupted run %s requires verification", h.Intent.RunID)
-				}
-				h.AppliedDigest = ""
-				h.LastMainlineSHA = sha
-				h.LastAppliedSHA = sha
-				if liveFP != "" {
-					h.StateFingerprint = liveFP
-				}
-				h.Intent = nil
-				return nil
-			})
+			record, err := execution.Repair(cmd.Context(), store, args[0], cfg.RepoID, sha, liveFP, orchestrator.CurrentActor(repo))
+			if record != nil {
+				fmt.Fprintf(cmd.OutOrStdout(), "interrupted run %s:\n", record.RunID)
+				printReceipts(cmd.OutOrStdout(), record.Receipts)
+			}
 			if err != nil {
 				return err
 			}
@@ -814,6 +814,12 @@ stacks:
 	})
 
 	return root
+}
+
+func printReceipts(w io.Writer, receipts []ledger.Receipt) {
+	for _, r := range receipts {
+		fmt.Fprintf(w, "  %s  %s  %s  %s\n", r.At.Format(time.RFC3339), r.Target, r.Phase, r.Outcome)
+	}
 }
 
 func formatStatusRow(

@@ -271,7 +271,7 @@ func (a *nixosAttempt) recover(ctx context.Context) error {
 		}
 		switch status, _ := a.call(ctx, "status"); status {
 		case "rolled_back":
-			return a.record("recover", "rolled_back")
+			return errors.Join(ErrRolledBack, a.record("recover", "rolled_back"))
 		case "promoted":
 			return errNixOSPromoted
 		case "superseded":
