@@ -19,12 +19,8 @@ import (
 	"github.com/shedrachokonofua/yuba/internal/ledger"
 )
 
-// ErrPreviewOnly refuses every mutating run on an engine that can only plan.
-// NixOS stays here until activation can roll itself back on the host.
-var ErrPreviewOnly = errors.New("nixos stacks are preview only: yuba cannot activate a host safely yet (no automatic rollback)")
-
-// PreviewOnly reports whether an engine has no safe apply.
-func PreviewOnly(engineName string) bool { return engineName == "nixos" }
+// ErrPreviewOnly refuses every mutating run on a stack without the opt-in.
+var ErrPreviewOnly = errors.New("stack is preview only: apply_enabled is not set")
 
 type HostStatus string
 

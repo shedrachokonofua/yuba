@@ -75,7 +75,7 @@ func (v *vyosSSH) credentials(ctx context.Context, cfg *config.VyOS, dir string,
 	v.server = key
 	root, err := os.OpenRoot(dir)
 	if err != nil {
-		return errors.New("vyos cannot open stack root")
+		return errors.New("vyos cannot open repository root")
 	}
 	defer root.Close()
 	pub, err := root.ReadFile(cfg.UserCA)

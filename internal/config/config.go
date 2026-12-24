@@ -185,11 +185,18 @@ var hostKeyRe = regexp.MustCompile(`^[a-z0-9@.-]+ [A-Za-z0-9+/]+=*$`)
 
 // ValidateSSH checks the SSH destination before constructing a known_hosts file.
 func (h Host) ValidateSSH() error {
-	if h.Address == "" || strings.HasPrefix(h.Address, "-") || strings.ContainsAny(h.Address, " \t\n\r\x00") {
-		return fmt.Errorf("address must be an ssh destination (got %q)", h.Address)
+	if err := h.validateAddress(); err != nil {
+		return err
 	}
 	if !hostKeyRe.MatchString(h.HostKey) {
 		return errors.New("host_key must be the host's public ssh key: \"<type> <base64>\"")
+	}
+	return nil
+}
+
+func (h Host) validateAddress() error {
+	if h.Address == "" || strings.HasPrefix(h.Address, "-") || strings.ContainsAny(h.Address, " \t\n\r\x00") {
+		return fmt.Errorf("address must be an ssh destination (got %q)", h.Address)
 	}
 	return nil
 }

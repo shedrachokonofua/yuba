@@ -120,6 +120,8 @@ func New(engineName string) (Adapter, error) {
 		return &NixOSAdapter{}, nil
 	case "goose":
 		return &GooseAdapter{}, nil
+	case "vyos":
+		return &VyOSAdapter{}, nil
 	default:
 		return nil, fmt.Errorf("unsupported engine %q", engineName)
 	}

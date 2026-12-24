@@ -16,7 +16,13 @@ var nixosAddress = regexp.MustCompile(`^root@[a-zA-Z0-9][a-zA-Z0-9.-]*$`)
 // ValidateNixOS checks the stricter requirements for a mutating host before
 // any of the hosts in a multi-host plan can be changed.
 func (h Host) ValidateNixOS(apply bool) error {
-	if err := h.ValidateSSH(); err != nil {
+	// A preview may be declared before its key is known. Connecting never is:
+	// every SSH operation calls ValidateSSH itself.
+	validate := h.ValidateSSH
+	if !apply && h.HostKey == "" {
+		validate = h.validateAddress
+	}
+	if err := validate(); err != nil {
 		return err
 	}
 

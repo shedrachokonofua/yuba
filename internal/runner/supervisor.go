@@ -84,6 +84,15 @@ func (s *Supervisor) Serve(ctx context.Context) error {
 		return fmt.Errorf("listen %s: %w", s.SocketPath, err)
 	}
 	defer ln.Close()
+	// Leaving earlier would kill an apply that is still recovering its host.
+	defer func() {
+		s.mu.Lock()
+		started := s.submitReq != nil
+		s.mu.Unlock()
+		if started {
+			<-s.doneCh
+		}
+	}()
 	_ = os.Chmod(s.SocketPath, 0o660)
 
 	// Notify systemd that control.sock is listening (Type=notify -> zero startup race).

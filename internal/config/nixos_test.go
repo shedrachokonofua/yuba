@@ -21,6 +21,18 @@ func TestNixOSApplyConfig(t *testing.T) {
 	if err := valid.ValidateNixOS(true); err != nil {
 		t.Fatal(err)
 	}
+	preview := valid
+	preview.HostKey = ""
+	if err := preview.ValidateNixOS(false); err != nil {
+		t.Errorf("offline preview needs a host key: %v", err)
+	}
+	if preview.ValidateNixOS(true) == nil || preview.ValidateSSH() == nil {
+		t.Error("connection without a pinned host key accepted")
+	}
+	preview.HostKey = "wrong"
+	if preview.ValidateNixOS(false) == nil {
+		t.Error("malformed host key accepted")
+	}
 	for name, change := range map[string]func(*Host){
 		"no ca":            func(h *Host) { h.SSHCAFingerprint = "" },
 		"bad ca":           func(h *Host) { h.SSHCAFingerprint += "\n" },

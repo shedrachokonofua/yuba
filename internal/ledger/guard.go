@@ -11,8 +11,12 @@ var ErrLeaseLost = errors.New("lease ownership lost")
 
 // Guard owns a lease from acquisition through finalization. Only the heartbeat
 // goroutine mutates its private lease copy. Shutdown joins it before releasing.
+//
+// Context stops the engine on cancellation or lease loss. Lease ownership
+// outlives a cancellation, so a host recovery can still record its outcome.
 type Guard struct {
 	Context context.Context
+	owned   context.Context
 	Lease   Lease
 	store   Store
 	stop    context.CancelCauseFunc
@@ -20,8 +24,13 @@ type Guard struct {
 }
 
 func Keep(ctx context.Context, s Store, l *Lease, tag string, ttl time.Duration) *Guard {
-	run, stop := context.WithCancelCause(ctx)
-	g := &Guard{Context: run, Lease: *l, store: s, stop: stop, done: make(chan struct{})}
+	run, stopRun := context.WithCancelCause(ctx)
+	owned, release := context.WithCancelCause(context.WithoutCancel(ctx))
+	stop := func(cause error) {
+		stopRun(cause)
+		release(cause)
+	}
+	g := &Guard{Context: run, owned: owned, Lease: *l, store: s, stop: stop, done: make(chan struct{})}
 	go g.heartbeat(*l, tag, ttl)
 	return g
 }
@@ -34,7 +43,7 @@ func (g *Guard) heartbeat(l Lease, tag string, ttl time.Duration) {
 		deadline := l.ExpiresAt.Add(-ttl / 10)
 		timer := time.NewTimer(min(delay, time.Until(deadline)))
 		select {
-		case <-g.Context.Done():
+		case <-g.owned.Done():
 			timer.Stop()
 			return
 		case <-timer.C:
@@ -43,7 +52,7 @@ func (g *Guard) heartbeat(l Lease, tag string, ttl time.Duration) {
 			g.stop(ErrLeaseLost)
 			return
 		}
-		ctx, cancel := context.WithDeadline(g.Context, deadline)
+		ctx, cancel := context.WithDeadline(g.owned, deadline)
 		next := l
 		etag, err := g.store.RenewLease(ctx, l.Stack, &next, tag, ttl)
 		cancel()
@@ -63,14 +72,26 @@ func (g *Guard) Check() error {
 	if err := context.Cause(g.Context); err != nil {
 		return err
 	}
-	l, _, err := g.store.GetLease(g.Context, g.Lease.Stack)
-	if err != nil {
-		return fmt.Errorf("verify lease: %w", err)
-	}
-	if l == nil || l.RunID != g.Lease.RunID || l.Fence != g.Lease.Fence || !time.Now().Before(l.ExpiresAt) {
-		return ErrLeaseLost
+	if _, err := g.Owned(); err != nil {
+		return err
 	}
 	return context.Cause(g.Context)
+}
+
+// Owned verifies the lease even after the run was cancelled. Use its context
+// only to record what already happened, never to start another effect.
+func (g *Guard) Owned() (context.Context, error) {
+	if err := context.Cause(g.owned); err != nil {
+		return nil, err
+	}
+	l, _, err := g.store.GetLease(g.owned, g.Lease.Stack)
+	if err != nil {
+		return nil, fmt.Errorf("verify lease: %w", err)
+	}
+	if l == nil || l.RunID != g.Lease.RunID || l.Fence != g.Lease.Fence || !time.Now().Before(l.ExpiresAt) {
+		return nil, ErrLeaseLost
+	}
+	return g.owned, context.Cause(g.owned)
 }
 
 func (g *Guard) Close() error {

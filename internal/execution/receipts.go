@@ -33,12 +33,14 @@ func (s *Session) Checkpoint(target, phase, outcome string) error {
 	default:
 		return fmt.Errorf("%w: invalid outcome", ErrReceipt)
 	}
-	if err := s.Guard.Check(); err != nil {
+	// Recovery outlives a cancelled run. Its evidence must still be written.
+	ctx, err := s.Guard.Owned()
+	if err != nil {
 		return errors.Join(ErrReceipt, err)
 	}
 	r := &s.Record
 	entry := ledger.Receipt{Target: target, Phase: phase, Outcome: outcome, At: time.Now().UTC()}
-	_, tag, err := ledger.WriteHeadAt(s.Guard.Context, s.Store, r.Stack, r.Fence, s.Proof.Heads[r.Stack], func(h *ledger.Head) error {
+	_, tag, err := ledger.WriteHeadAt(ctx, s.Store, r.Stack, r.Fence, s.Proof.Heads[r.Stack], func(h *ledger.Head) error {
 		i := h.Intent
 		if h.PendingAudit != nil || i == nil || i.RunID != r.RunID || i.Fence != r.Fence || i.PlanSHA256 != r.PlanSHA256 {
 			return ErrChanged

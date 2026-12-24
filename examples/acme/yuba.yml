@@ -93,9 +93,11 @@ stacks:
       edge-01:                             # also the flake attribute, unless `attr` is set
         address: root@10.0.0.11
         host_key: ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleExampleExampleExampleExampleExample01
+        ssh_ca_fingerprint: SHA256:ExampleExampleExampleExampleExampleExampleE
       edge-02:
         address: root@10.0.0.12
         host_key: ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleExampleExampleExampleExampleExample02
+        ssh_ca_fingerprint: SHA256:ExampleExampleExampleExampleExampleExampleE
     watch: ["nix/**"]
     credentials:
       apply: [ssh]

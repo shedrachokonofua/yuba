@@ -157,8 +157,31 @@
       "type": "object",
       "additionalProperties": false,
       "required": ["engine"],
+      "allOf": [
+        {
+          "if": { "properties": { "engine": { "const": "vyos" } } },
+          "then": { "required": ["vyos"] },
+          "else": { "properties": { "vyos": false } }
+        },
+        {
+          "if": { "properties": { "engine": { "const": "goose" } } },
+          "then": { "required": ["goose", "dir", "depends_on"] }
+        },
+        {
+          "if": {
+            "required": ["apply_enabled"],
+            "properties": { "engine": { "const": "nixos" }, "apply_enabled": { "const": true } }
+          },
+          "then": { "properties": { "hosts": { "additionalProperties": { "required": ["host_key", "probe"] } } } }
+        }
+      ],
       "properties": {
-        "engine": { "type": "string", "enum": ["tofu", "nixos", "ansible"] },
+        "engine": { "type": "string", "enum": ["tofu", "nixos", "goose", "vyos", "ansible"] },
+        "apply_enabled": {
+          "type": "boolean",
+          "default": false,
+          "description": "nixos, goose, vyos: allow apply. Without it the stack is preview only."
+        },
         "dir": { "type": "string" },
         "state_bucket": { "type": "string" },
         "state_key": { "type": "string" },
@@ -177,12 +200,38 @@
           "additionalProperties": {
             "type": "object",
             "additionalProperties": false,
-            "required": ["address", "host_key"],
+            "required": ["address", "ssh_ca_fingerprint"],
             "properties": {
               "attr": { "type": "string", "description": "Flake attribute; defaults to the host's name" },
               "address": { "type": "string", "description": "ssh destination, e.g. root@10.0.0.5" },
-              "host_key": { "type": "string", "description": "The host's public ssh key: \"<type> <base64>\"" }
+              "host_key": { "type": "string", "description": "The host's public ssh key: \"<type> <base64>\". Required to connect and when apply_enabled is true" },
+              "port": { "type": "integer", "minimum": 0, "maximum": 65535, "description": "ssh port; defaults to 22" },
+              "ssh_ca_fingerprint": { "type": "string", "pattern": "^SHA256:[A-Za-z0-9+/]{43}$", "description": "OpenSSH SHA256 fingerprint of the user CA the host must keep trusting" },
+              "probe": { "type": "array", "minItems": 1, "items": { "type": "string" }, "description": "Argv run from the runner after activation; it must succeed before the system is promoted. Required when apply_enabled is true" }
             }
+          }
+        },
+        "goose": {
+          "type": "object",
+          "description": "goose: ClickHouse migrations run by the activated NixOS host",
+          "additionalProperties": false,
+          "required": ["host"],
+          "properties": {
+            "host": { "type": "string", "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$", "description": "Host name in the NixOS stack named by depends_on" }
+          }
+        },
+        "vyos": {
+          "type": "object",
+          "description": "vyos: one router, changed as a whole with commit-confirm",
+          "additionalProperties": false,
+          "required": ["address", "user_ca", "render", "probe"],
+          "properties": {
+            "address": { "type": "string", "description": "user@host" },
+            "port": { "type": "integer", "minimum": 0, "maximum": 65535, "description": "ssh port; defaults to 22" },
+            "host_key": { "type": "string", "description": "The router's public ssh key; or set YUBA_VYOS_HOST_KEY. One of them is required to connect" },
+            "user_ca": { "type": "string", "description": "User CA public key file, relative to the repository root" },
+            "render": { "type": "array", "minItems": 1, "items": { "type": "string" }, "description": "Argv that prints the candidate configuration as JSON" },
+            "probe": { "type": "array", "minItems": 1, "items": { "type": "string" }, "description": "Argv run from the runner; it must succeed before the commit is confirmed" }
           }
         },
         "playbook": { "type": "string" },

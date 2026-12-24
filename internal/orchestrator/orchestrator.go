@@ -1254,7 +1254,7 @@ func printSummary(w io.Writer, sum *engine.PlanSummary, viols []engine.GateViola
 		preview, shortSHA(sum.PlanSHA256), sum.Add, sum.Change, sum.Destroy, sum.Replace)
 	for _, c := range sum.Changes {
 		fmt.Fprintf(w, "  %-14s %s\n", strings.Join(c.Actions, "/"), c.Address)
-		if c.Type == "vyos.config" || c.Address == "vyos.config" {
+		if c.Type == "vyos_config" {
 			for _, path := range c.Attributes {
 				fmt.Fprintf(w, "    %s\n", path)
 			}
@@ -1279,8 +1279,12 @@ func printHost(w io.Writer, h engine.HostPlan) {
 		return
 	}
 	fmt.Fprintf(w, "  running:      %s\n", h.Running)
-	fmt.Fprintf(w, "  boot default: %s\n", h.Profile)
-	if h.Running != h.Profile {
+	fmt.Fprintf(w, "  profile:      %s\n", h.Profile)
+	fmt.Fprintf(w, "  boot default: %s\n", h.Boot)
+	if h.Boot != h.Profile {
+		fmt.Fprintln(w, "  ⚠ the boot loader does not select the system profile: an apply will refuse this host")
+	}
+	if h.Running != h.Boot {
 		fmt.Fprintln(w, "  ⚠ the host already differs from its own boot default: a reboot would change it")
 	}
 	if h.Diff == nil {

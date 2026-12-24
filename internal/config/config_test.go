@@ -148,7 +148,7 @@ func TestStackMatchesNestedDirs(t *testing.T) {
 	}
 }
 
-func TestNixOSHostsNeedAnAddressAndAHostKey(t *testing.T) {
+func TestNixOSHostsNeedAnAddressAndAHostKeyToApply(t *testing.T) {
 	key := "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA"
 	load := func(hosts string) error {
 		hosts = strings.ReplaceAll(hosts, "{ web: {", "{ web: { ssh_ca_fingerprint: SHA256:bVQ7IJVIvUh9J04HnVYehaQCLUzE5sxXYOQTgZiACZM,")
@@ -163,11 +163,15 @@ func TestNixOSHostsNeedAnAddressAndAHostKey(t *testing.T) {
 	if err := load("{ web: { address: root@10.0.0.5, host_key: " + key + " } }"); err != nil {
 		t.Fatal(err)
 	}
+	// A preview can be selected and validated offline before its key is known.
+	if err := load("{ web: { address: root@10.0.0.5 } }"); err != nil {
+		t.Fatal(err)
+	}
 	for name, hosts := range map[string]string{
 		"no hosts":          "{}",
 		"no address":        "{ web: { host_key: " + key + " } }",
 		"option as address": "{ web: { address: -oProxyCommand=x, host_key: " + key + " } }",
-		"no host key":       "{ web: { address: root@10.0.0.5 } }",
+		"apply, no key":     "{ web: { address: root@10.0.0.5, probe: [dig] } }\n    apply_enabled: true",
 		"two host keys":     "{ web: { address: root@10.0.0.5, host_key: \"" + key + "\\n* " + key + "\" } }",
 	} {
 		if err := load(hosts); err == nil {
