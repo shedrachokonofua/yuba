@@ -1,0 +1,176 @@
+package engine
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/shedrachokonofua/yuba/internal/config"
+	"github.com/shedrachokonofua/yuba/internal/ledger"
+)
+
+// GooseAdapter uses the NixOS-installed helper over fresh pinned SSH. Plan is
+// read-only, including on a host that has never had a goose version table.
+type GooseAdapter struct{}
+
+const gooseHelper = "/run/current-system/sw/bin/yuba-clickhouse-goose"
+
+func (*GooseAdapter) Name() string { return "goose" }
+
+func (*GooseAdapter) Version(context.Context, map[string]string) (string, error) {
+	// The CLI lives on the target. Plan binds its observed version separately.
+	return "goose-host-v1", nil
+}
+
+type goosePlan struct {
+	Host      string
+	Target    config.Host
+	Dir       string
+	Bundle    gooseBundle
+	Installed string
+	Version   string
+	Current   int64
+}
+
+var gooseObservation = regexp.MustCompile(`^v1 ([0-9]+\.[0-9]+\.[0-9]+) ([0-9a-f]{64}) (0|[1-9][0-9]{0,17})$`)
+
+func (p goosePlan) request(ctx context.Context, env map[string]string, phase string) error {
+	expected := p.Bundle.Last
+	if phase == "up" {
+		expected = p.Current
+	}
+	// The helper checks both hashes and the version under the host lock.
+	// Only fixed commands go into the SSH command string.
+	input := fmt.Sprintf("%s %s %d %d\n", p.Version, p.Bundle.Digest, expected, p.Bundle.Last)
+	out, err := pinnedSSH(ctx, p.Target, append(os.Environ(), mergeEnv(env)...), gooseHelper+" "+phase, input)
+	if err != nil {
+		return fmt.Errorf("goose %s on %s: %w", phase, p.Host, err)
+	}
+	if string(out) != fmt.Sprintf("ok %d\n", p.Bundle.Last) {
+		return fmt.Errorf("goose %s on %s: invalid confirmation", phase, p.Host)
+	}
+	return nil
+}
+
+func (g *GooseAdapter) Plan(ctx context.Context, st config.StackConfig, opts PlanOptions) (*PlanArtifact, *PlanSummary, error) {
+	if len(opts.Targets) > 0 || opts.Fast {
+		return nil, nil, errors.New("goose requires a full ordered plan without individual targets")
+	}
+	b, err := readGooseBundle(opts.WorkDir, st.Dir)
+	if err != nil {
+		return nil, nil, err
+	}
+	p := goosePlan{Host: st.Goose.Host, Target: st.Goose.Target, Dir: st.Dir, Bundle: b}
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	const observe = "if test -x " + gooseHelper + "; then exec " + gooseHelper + " observe; else echo missing; fi"
+	out, err := pinnedSSH(ctx, p.Target, append(os.Environ(), mergeEnv(opts.Env)...), observe, "")
+	if err != nil {
+		return nil, nil, fmt.Errorf("goose observation on %s: %w", p.Host, err)
+	}
+	if m := gooseObservation.FindStringSubmatch(strings.TrimSpace(string(out))); m != nil {
+		p.Version, p.Installed = m[1], m[2]
+		p.Current, err = strconv.ParseInt(m[3], 10, 64)
+		if err != nil || p.Current > b.Last || (p.Current > 0 && p.Current < b.First) {
+			return nil, nil, errors.New("goose history is outside the reviewed migration range (no downgrade)")
+		}
+	} else if string(out) != "missing\n" {
+		return nil, nil, errors.New("invalid goose observation")
+	}
+
+	sum := &PlanSummary{PreviewOnly: !st.ApplyEnabled}
+	addr := "goose." + p.Host
+	if p.Installed != b.Digest {
+		// NixOS must activate the candidate before the migration can be
+		// authorized. A bootstrap plan never guesses the database version.
+		if opts.Mode != ModePlan {
+			return nil, nil, errors.New("activate and verify the matching NixOS migration bundle before applying goose")
+		}
+		sum.Unknown++
+		sum.PreviewOnly = true
+		sum.Changes = append(sum.Changes, ledger.RedactedChange{
+			Address: addr, Type: "goose_bundle", Actions: []string{"unknown"},
+			Attributes: []string{"requires NixOS activation and a fresh migration plan"},
+		})
+	} else if p.Current == b.Last && opts.Mode == ModePlan {
+		// A previous attempt may have completed DDL but lost a probe or a
+		// receipt. Never turn the version number alone into verified success.
+		for _, phase := range []string{"status", "sample"} {
+			if err := p.request(ctx, opts.Env, phase); err != nil {
+				return nil, nil, err
+			}
+		}
+	} else {
+		for n := max(b.First, p.Current+1); n <= b.Last; n++ {
+			sum.Add++
+			sum.Changes = append(sum.Changes, ledger.RedactedChange{
+				Address: fmt.Sprintf("%s.%d", addr, n), Type: "goose_migration", Actions: []string{"create"},
+				Attributes: []string{"forward only, host rollback does not undo database changes"},
+			})
+		}
+	}
+
+	data, err := json.Marshal(p)
+	if err != nil {
+		return nil, nil, err
+	}
+	sum.PlanSHA256 = fmt.Sprintf("%x", sha256.Sum256(data))
+	return &PlanArtifact{Data: data, SHA256: sum.PlanSHA256, EngineVersion: p.Version, FullRefresh: p.Installed == b.Digest}, sum, nil
+}
+
+func (*GooseAdapter) Apply(ctx context.Context, st config.StackConfig, art *PlanArtifact, opts ApplyOptions) (*ApplyResult, error) {
+	if !st.ApplyEnabled || opts.Record == nil {
+		return nil, errors.New("goose requires explicit apply_enabled and durable receipts")
+	}
+	var p goosePlan
+	if art == nil || !art.FullRefresh || art.Targeted || fmt.Sprintf("%x", sha256.Sum256(art.Data)) != art.SHA256 ||
+		json.Unmarshal(art.Data, &p) != nil || p.Host != st.Goose.Host || p.Dir != st.Dir ||
+		p.Target.Address != st.Goose.Target.Address || p.Target.HostKey != st.Goose.Target.HostKey ||
+		p.Target.Port != st.Goose.Target.Port || p.Installed != p.Bundle.Digest || p.Current > p.Bundle.Last {
+		return nil, errors.New("invalid or stale goose plan")
+	}
+	bundle, err := readGooseBundle(opts.WorkDir, st.Dir)
+	if err != nil || bundle != p.Bundle {
+		return nil, errors.New("goose migration or verification input changed after planning")
+	}
+
+	res := &ApplyResult{}
+	if p.Current < p.Bundle.Last {
+		if err := opts.Record(p.Host, "goose_apply", "unknown"); err != nil {
+			return res, err
+		}
+		if err := p.request(ctx, opts.Env, "up"); err != nil {
+			// An interrupted up-to may have committed some or all DDL. Never
+			// manufacture a failed/rolled-back receipt or retry it here.
+			res.FailedAddrs = []string{"goose." + p.Host}
+			res.Err = fmt.Errorf("database outcome unknown, inspect goose history before retry: %w", err)
+			return res, res.Err
+		}
+		for n := max(p.Bundle.First, p.Current+1); n <= p.Bundle.Last; n++ {
+			res.AppliedAddrs = append(res.AppliedAddrs, fmt.Sprintf("goose.%s.%d", p.Host, n))
+		}
+		if err := opts.Record(p.Host, "goose_apply", "succeeded"); err != nil {
+			return res, err
+		}
+	}
+	for _, phase := range []string{"status", "sample"} {
+		err := p.request(ctx, opts.Env, phase)
+		outcome := "succeeded"
+		if err != nil {
+			outcome = "failed"
+		}
+		if err := errors.Join(err, opts.Record(p.Host, "goose_"+phase, outcome)); err != nil {
+			res.Err = err
+			return res, err
+		}
+	}
+	res.OutputsSHA256 = p.Bundle.Digest
+	return res, nil
+}

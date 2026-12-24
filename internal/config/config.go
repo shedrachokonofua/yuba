@@ -203,6 +203,7 @@ type StackConfig struct {
 	Flake         string            `yaml:"flake"`
 	BuildStore    string            `yaml:"build_store"`
 	Hosts         map[string]Host   `yaml:"hosts"`
+	Goose         GooseConfig       `yaml:"goose"`
 	Playbook      string            `yaml:"playbook"`
 	Inventory     string            `yaml:"inventory"`
 	DependsOn     []string          `yaml:"depends_on"`
@@ -425,6 +426,11 @@ func (c *Config) Validate() error {
 					return fmt.Errorf("stack %q host %q: %w", name, hn, err)
 				}
 			}
+		case "goose":
+			if err := st.bindGooseHost(c.Stacks); err != nil {
+				return fmt.Errorf("stack %q (goose): %w", name, err)
+			}
+			c.Stacks[name] = st
 		case "ansible":
 			if st.Playbook == "" {
 				return fmt.Errorf("stack %q (ansible): playbook is required", name)
