@@ -101,11 +101,3 @@ stacks:
     watch: ["nix/**"]
     credentials:
       apply: [ssh]
-
-  routers:
-    engine: ansible
-    playbook: ansible/playbooks/routers.yml
-    inventory: ansible/inventory/hosts.yml
-    watch: ["ansible/**"]
-    credentials:
-      apply: [ssh, vault]

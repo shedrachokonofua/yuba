@@ -27,6 +27,7 @@ type PlanExecutor interface {
 
 // Supervisor owns the single-run state machine inside `yuba-run@<id>.service`.
 type Supervisor struct {
+	stopApply  context.CancelFunc // set for an engine that recovers its target when cancelled
 	RunID      string
 	SocketPath string
 	LogPath    string
@@ -217,6 +218,11 @@ func (s *Supervisor) handleConn(ctx context.Context, conn net.Conn) {
 					_ = s.Tracker.Signal(syscall.SIGINT)
 				}
 			}
+			s.mu.Lock()
+			if s.state == StateApplying && s.stopApply != nil {
+				s.stopApply()
+			}
+			s.mu.Unlock()
 			select {
 			case s.cancelCh <- msg.Mode:
 			default:
@@ -377,6 +383,9 @@ func (s *Supervisor) runLifecycle(ctx context.Context, req *SubmitMsg) {
 	}); ok {
 		lost = live.LeaseDone()
 		noop = live.Noop()
+	}
+	if e, ok := s.Executor.(interface{ StopOnCancel() bool }); ok && e.StopOnCancel() {
+		s.stopApply = cancelRun
 	}
 	if len(viols) > 0 || req.Mode == engine.ModePlan || noop {
 		if len(viols) > 0 {

@@ -128,6 +128,7 @@ func TestVyOSCommitRequiresFreshSSHAndProbeReceipts(t *testing.T) {
 		{"receipt", false, "compare close"},
 		{"ledger", false, "compare commit close"},
 		{"after-probe", false, "compare commit trust fresh close"},
+		{"commit", false, "compare commit close"},
 		{"confirm", false, "compare commit trust fresh confirm close"},
 		{"save", false, "compare commit trust fresh confirm save close"},
 		{"readback", false, "compare commit trust fresh confirm save readback close"},
@@ -160,6 +161,10 @@ func TestVyOSCommitRequiresFreshSSHAndProbeReceipts(t *testing.T) {
 			}})
 			if (err == nil) != (tc.fail == "") || strings.Join(f.steps, " ") != tc.want {
 				t.Fatalf("steps %v err %v", f.steps, err)
+			}
+			lost := tc.fail == "commit" || tc.fail == "confirm" || tc.fail == "save"
+			if errors.Is(err, ErrOutcomeUnknown) != lost {
+				t.Fatalf("lost reply misreported: %v", err)
 			}
 			if (err == nil && result.OutputsSHA256 != f.compare.Candidate) || (err != nil && result.OutputsSHA256 != "") {
 				t.Fatal("published an unverified configuration digest")

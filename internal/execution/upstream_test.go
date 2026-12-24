@@ -53,7 +53,7 @@ func TestGooseRequiresCompletedUpstream(t *testing.T) {
 				tc.conf(stacks)
 			}
 			st := stacks["app"]
-			err := s.RequireUpstream(&st, stacks)
+			err := s.Admit(&st, stacks)
 			if !errors.Is(err, tc.want) || (tc.want == nil) != (st.Goose.VerifiedHostSHA256 == "verified") {
 				t.Fatalf("err=%v digest=%q", err, st.Goose.VerifiedHostSHA256)
 			}
@@ -71,7 +71,7 @@ func TestGooseUpstreamIsPinned(t *testing.T) {
 	s := openTest(t, store, "pinned")
 	stacks := gooseStacks()
 	st := stacks["app"]
-	if err := s.RequireUpstream(&st, stacks); err != nil {
+	if err := s.Admit(&st, stacks); err != nil {
 		t.Fatal(err)
 	}
 	// The adapter gets the pinned output, whatever its caller passed.
@@ -92,7 +92,7 @@ func TestGooseUpstreamIsPinned(t *testing.T) {
 	if _, err := store.PutHeadCAS(ctx, "dep", &ledger.Head{Engine: "nixos", LiveOutputsSHA256: "newer"}, tag); err != nil {
 		t.Fatal(err)
 	}
-	if err := next.RequireUpstream(&st, stacks); !errors.Is(err, ErrChanged) {
+	if err := next.Admit(&st, stacks); !errors.Is(err, ErrChanged) {
 		t.Fatalf("upstream moved: %v", err)
 	}
 	if err := next.Begin(ledger.Actor{}); !errors.Is(err, ErrChanged) {

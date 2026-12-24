@@ -54,7 +54,7 @@ const gooseLaunch = `
 if [[ $1 == observe ]]; then
     printf '%s\n' "$running"
     if [[ $# -gt 1 ]]; then
-        verified=$(printf '{"%s":"%s"}' "$2" "$running" | sha256sum)
+        verified=$(printf '%s%s"}}' "$2" "$running" | sha256sum)
         [[ ${verified%% *} == "$3" ]] || { echo unverified; exit 0; }
     fi
     if [[ -x ` + gooseHelper + ` ]]; then
@@ -70,7 +70,7 @@ exec ` + gooseHelper + ` "$1" <<< "$3 $4 $5 $6"
 func (p goosePlan) call(ctx context.Context, env map[string]string, phase, verified string) ([]byte, error) {
 	command := "bash -s -- " + phase
 	if verified != "" {
-		command += fmt.Sprintf(" '%s' %s", p.Host, verified)
+		command += fmt.Sprintf(" '%s' %s", hostDigestPrefix(p.Host, p.Target), verified)
 	}
 	if phase != "observe" {
 		// Only validated store paths, versions and a SHA cross the remote
@@ -111,6 +111,10 @@ func (g *GooseAdapter) Plan(ctx context.Context, st config.StackConfig, opts Pla
 	if opts.Mode != ModePlan {
 		if verified = st.Goose.VerifiedHostSHA256; !hostDigest.MatchString(verified) {
 			return nil, nil, fmt.Errorf("goose on %s: %w by %q", p.Host, ErrUnverifiedHost, p.ActivationStack)
+		}
+		// Its fields have a fixed, shell-safe format once they are valid.
+		if err := p.Target.ValidateNixOS(true); err != nil {
+			return nil, nil, err
 		}
 	}
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
@@ -194,7 +198,7 @@ func (*GooseAdapter) Apply(ctx context.Context, st config.StackConfig, art *Plan
 	}
 	// A matching package does not prove the activated host passed its probes.
 	// The pinned dependency must cover this exact name and boot generation.
-	want := NixOSOutputsSHA256(map[string]string{p.Host: p.Running})
+	want := NixOSOutputsSHA256(map[string]config.Host{p.Host: p.Target}, map[string]string{p.Host: p.Running})
 	if want == "" || st.Goose.VerifiedHostSHA256 != want {
 		return nil, fmt.Errorf("goose on %s: %w by %q", p.Host, ErrUnverifiedHost, p.ActivationStack)
 	}
@@ -212,7 +216,7 @@ func (*GooseAdapter) Apply(ctx context.Context, st config.StackConfig, art *Plan
 			// An interrupted up-to may have committed some or all DDL. Never
 			// manufacture a failed/rolled-back receipt or retry it here.
 			res.FailedAddrs = []string{"goose." + p.Host}
-			res.Err = fmt.Errorf("database outcome unknown, inspect goose history before retry: %w", err)
+			res.Err = fmt.Errorf("goose migration: %w: %w", ErrOutcomeUnknown, err)
 			return res, res.Err
 		}
 		for n := max(p.Bundle.First, p.Current+1); n <= p.Bundle.Last; n++ {

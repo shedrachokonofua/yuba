@@ -3,6 +3,7 @@ package execution
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -69,4 +70,58 @@ func (c *cancelledHost) Apply(ctx context.Context, _ config.StackConfig, _ *engi
 	time.Sleep(c.wait)
 	c.err = opts.Record("nixos.vm", "recover", "rolled_back")
 	return &engine.ApplyResult{}, ctx.Err()
+}
+
+// A lost reply must not become a failure that the next run simply repeats.
+func TestUnknownOutcomeKeepsIntentUntilRepair(t *testing.T) {
+	for _, name := range []string{"goose", "vyos"} {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			store := ledger.NewMemoryStore()
+			s := openTest(t, store, "lost")
+			s.Record.Engine = name
+			if err := s.Begin(ledger.Actor{}); err != nil {
+				t.Fatal(err)
+			}
+			lost := &effect{apply: func(o engine.ApplyOptions) error {
+				if err := o.Record("target", "mutate", "unknown"); err != nil {
+					return err
+				}
+				return fmt.Errorf("reply lost: %w", engine.ErrOutcomeUnknown)
+			}}
+			if _, err := s.Apply(lost, config.StackConfig{Engine: name}, nil, engine.ApplyOptions{}, nil); !errors.Is(err, engine.ErrOutcomeUnknown) || s.Record.Outcome != "unknown" {
+				t.Fatalf("%q %v", s.Record.Outcome, err)
+			}
+			if err := s.Guard.Close(); err != nil {
+				t.Fatal(err)
+			}
+			h, _, _ := store.GetHead(ctx, "app")
+			if h.Intent == nil || len(h.Intent.Receipts) != 2 || h.Intent.Receipts[1].Outcome != "unknown" || h.RecoveryDebt != "" {
+				t.Fatalf("head %+v", h)
+			}
+			if _, err := Capture(ctx, store, "app", nil); !errors.Is(err, ErrInterrupted) {
+				t.Fatalf("retry allowed: %v", err)
+			}
+		})
+	}
+}
+
+func TestMissingHooksOpenNoIntent(t *testing.T) {
+	ctx := context.Background()
+	store := ledger.NewMemoryStore()
+	if _, err := store.PutHeadCAS(ctx, "app", &ledger.Head{PostApplyDue: true, RecoveryDebt: "post_apply failed"}, ""); err != nil {
+		t.Fatal(err)
+	}
+	s := openTest(t, store, "retry")
+	st := withHook()
+	if err := s.Admit(&st, nil); err != nil {
+		t.Fatal(err)
+	}
+	st.Hooks = config.HooksConfig{}
+	if err := s.Admit(&st, nil); !errors.Is(err, ErrPostApply) {
+		t.Fatalf("retry without its hooks: %v", err)
+	}
+	if h, _, _ := store.GetHead(ctx, "app"); h.Intent != nil || !h.PostApplyDue {
+		t.Fatalf("head %+v", h)
+	}
 }

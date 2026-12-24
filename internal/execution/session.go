@@ -118,11 +118,19 @@ func (s *Session) Open() error {
 	return nil
 }
 
-// RequireUpstream admits a migration only behind the pinned, completed NixOS
-// run that vouches for its host. Both runners call it before planning, so a
-// refusal contacts neither the host nor the database. Later changes to the
+// Admit refuses a run that could not finish. Both runners call it before
+// planning, so a refusal opens no intent and contacts no target.
+func (s *Session) Admit(st *config.StackConfig, stacks map[string]config.StackConfig) error {
+	if s.postApplyDue && len(st.Hooks.PostApply) == 0 {
+		return fmt.Errorf("%w: required hooks missing", ErrPostApply)
+	}
+	return s.requireUpstream(st, stacks)
+}
+
+// requireUpstream admits a migration only behind the pinned, completed NixOS
+// run that vouches for its host. Later changes to the
 // upstream head fail check, and the adapter compares the running generation.
-func (s *Session) RequireUpstream(st *config.StackConfig, stacks map[string]config.StackConfig) error {
+func (s *Session) requireUpstream(st *config.StackConfig, stacks map[string]config.StackConfig) error {
 	if st.Engine != "goose" {
 		return nil
 	}

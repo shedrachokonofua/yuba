@@ -81,10 +81,11 @@ echo "ok $target"
 	t.Setenv("BUNDLE", b.Digest)
 	t.Setenv("OBSERVED", "v1 3.30.0 "+b.Digest+" 0")
 	activation, _ := newNixOSApply(t)
+	host := activation.Hosts["web"]
 	return dir, config.StackConfig{Engine: "goose", Dir: "clickhouse", ApplyEnabled: true,
 		Goose: config.GooseConfig{
-			Host: "db", Target: activation.Hosts["web"], ActivationStack: "database",
-			VerifiedHostSHA256: NixOSOutputsSHA256(map[string]string{"db": os.Getenv("TEST_RUNNING")}),
+			Host: "db", Target: host, ActivationStack: "database",
+			VerifiedHostSHA256: NixOSOutputsSHA256(map[string]config.Host{"db": host}, map[string]string{"db": os.Getenv("TEST_RUNNING")}),
 		}}
 }
 
@@ -140,7 +141,8 @@ func TestGooseOrderedReceipts(t *testing.T) {
 				return nil
 			}})
 			if (err == nil) != (tc.name == "success") || strings.Contains(fmt.Sprint(err), "private fixture") || !reflect.DeepEqual(got, tc.outcomes) ||
-				gooseCalls(t) != tc.calls || res == nil || len(res.AppliedAddrs) != tc.applied {
+				gooseCalls(t) != tc.calls || res == nil || len(res.AppliedAddrs) != tc.applied ||
+				errors.Is(err, ErrOutcomeUnknown) != (tc.fail == "up" || tc.bad == "up") {
 				t.Fatalf("result %+v err %v receipts %v calls %q", res, err, got, gooseCalls(t))
 			}
 		})
@@ -222,10 +224,11 @@ func TestGooseRequiresVerifiedHostForMigrationAndNoop(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		hosts := map[string]config.Host{"db": st.Goose.Target, "other": st.Goose.Target}
 		for _, tc := range []struct{ source, digest string }{
 			{"database", ""},
-			{"database", NixOSOutputsSHA256(map[string]string{"db": "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-nixos-other"})},
-			{"database", NixOSOutputsSHA256(map[string]string{"other": os.Getenv("TEST_RUNNING")})},
+			{"database", NixOSOutputsSHA256(hosts, map[string]string{"db": "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-nixos-other"})},
+			{"database", NixOSOutputsSHA256(hosts, map[string]string{"other": os.Getenv("TEST_RUNNING")})},
 			{"other", st.Goose.VerifiedHostSHA256},
 		} {
 			st.Goose.ActivationStack, st.Goose.VerifiedHostSHA256 = tc.source, tc.digest
@@ -241,14 +244,18 @@ func TestGooseRequiresVerifiedHostForMigrationAndNoop(t *testing.T) {
 }
 
 func TestGoosePlansNoMutationOnAnUnverifiedHost(t *testing.T) {
-	for name, digest := range map[string]string{
-		"missing":   "",
-		"malformed": "'; true #",
-		"stale":     NixOSOutputsSHA256(map[string]string{"db": "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-nixos-other"}),
+	for name, change := range map[string]func(*config.GooseConfig){
+		"missing":   func(g *config.GooseConfig) { g.VerifiedHostSHA256 = "" },
+		"malformed": func(g *config.GooseConfig) { g.VerifiedHostSHA256 = "'; true #" },
+		"stale": func(g *config.GooseConfig) {
+			g.VerifiedHostSHA256 = NixOSOutputsSHA256(map[string]config.Host{"db": g.Target}, map[string]string{"db": "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-nixos-other"})
+		},
+		"replaced machine": func(g *config.GooseConfig) { g.Target.Address = "root@replacement" },
+		"another port":     func(g *config.GooseConfig) { g.Target.Port = 2222 },
 	} {
 		t.Run(name, func(t *testing.T) {
 			dir, st := gooseFixture(t)
-			st.Goose.VerifiedHostSHA256 = digest
+			change(&st.Goose)
 			for _, mode := range []Mode{ModePatch, ModeReconcile} {
 				_, _, err := (&GooseAdapter{}).Plan(t.Context(), st, PlanOptions{WorkDir: dir, Mode: mode})
 				if !errors.Is(err, ErrUnverifiedHost) {

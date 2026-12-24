@@ -176,7 +176,7 @@
         }
       ],
       "properties": {
-        "engine": { "type": "string", "enum": ["tofu", "nixos", "goose", "vyos", "ansible"] },
+        "engine": { "type": "string", "enum": ["tofu", "nixos", "goose", "vyos"] },
         "apply_enabled": {
           "type": "boolean",
           "default": false,
@@ -234,8 +234,6 @@
             "probe": { "type": "array", "minItems": 1, "items": { "type": "string" }, "description": "Argv run from the runner; it must succeed before the commit is confirmed" }
           }
         },
-        "playbook": { "type": "string" },
-        "inventory": { "type": "string" },
         "depends_on": {
           "type": "array",
           "items": { "type": "string" }

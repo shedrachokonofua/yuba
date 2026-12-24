@@ -1,5 +1,5 @@
 {
-  description = "yuba — The thin, multiplayer skin on top of OpenTofu, NixOS, and Ansible";
+  description = "yuba — The thin, multiplayer skin on top of OpenTofu and NixOS";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
@@ -25,7 +25,7 @@
             "-X main.version=${self.shortRev or "dev"}"
           ];
           meta = with pkgs.lib; {
-            description = "The thin, multiplayer skin on top of OpenTofu, NixOS, and Ansible";
+            description = "The thin, multiplayer skin on top of OpenTofu and NixOS";
             homepage = "https://github.com/shedrachokonofua/yuba";
             license = licenses.asl20;
             mainProgram = "yuba";

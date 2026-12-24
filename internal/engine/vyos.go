@@ -183,10 +183,10 @@ func (v *VyOSAdapter) Apply(ctx context.Context, st config.StackConfig, art *Pla
 			}
 		}
 		if err := fn(); err != nil {
-			if !mutate {
-				err = errors.Join(err, record(phase, "failed"))
+			if mutate {
+				return fmt.Errorf("vyos %s: %w: %w", phase, ErrOutcomeUnknown, err)
 			}
-			return err
+			return errors.Join(err, record(phase, "failed"))
 		}
 		return record(phase, "succeeded")
 	}

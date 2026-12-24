@@ -50,3 +50,16 @@ func TestSchemaKnowsEveryStackSetting(t *testing.T) {
 		}
 	}
 }
+
+func TestExampleLoads(t *testing.T) {
+	for _, name := range []string{"YUBA_LEDGER_BUCKET", "YUBA_LEDGER_KMS_KEY", "CI_AWS_PLAN_ROLE", "CI_AWS_APPLY_ROLE"} {
+		t.Setenv(name, "example")
+	}
+	c, err := Load("../../examples/acme/yuba.yml", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(c.Stacks) != 3 {
+		t.Fatalf("stacks %v", c.StackNames())
+	}
+}

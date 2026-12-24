@@ -141,7 +141,7 @@ func (e *RealExecutor) RunPlan(ctx context.Context, req *SubmitMsg, out io.Write
 		if err := e.session.Open(); err != nil {
 			return nil, nil, nil, err
 		}
-		if err := e.session.RequireUpstream(&st, cfg.Stacks); err != nil {
+		if err := e.session.Admit(&st, cfg.Stacks); err != nil {
 			return nil, nil, nil, err
 		}
 		ctx = guard.Context
@@ -232,6 +232,10 @@ func (e *RealExecutor) LeaseDone() <-chan struct{} {
 }
 
 func (e *RealExecutor) Noop() bool { return e.noop }
+
+// StopOnCancel reports whether cancelling an apply is safe without a child
+// process to signal. A NixOS activation then rolls back and verifies the host.
+func (e *RealExecutor) StopOnCancel() bool { return e.stack.Engine == "nixos" }
 
 func (e *RealExecutor) Close() error {
 	if e.cleanupPlan != nil {

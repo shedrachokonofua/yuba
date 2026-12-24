@@ -242,7 +242,7 @@ func errorOutcome(err error) string {
 	switch {
 	case errors.Is(err, ErrWIPExpired):
 		return "expired"
-	case errors.Is(err, ErrWIPDeferred):
+	case errors.Is(err, ErrWIPDeferred), errors.Is(err, ErrUpstreamDeferred):
 		return "deferred"
 	case errors.Is(err, ErrWIPBlocked):
 		return "blocked"
@@ -260,6 +260,9 @@ func errorOutcome(err error) string {
 func failureReason(err error) string {
 	if errors.Is(err, ErrWIPBlocked) || errors.Is(err, ErrWIPDeferred) || errors.Is(err, ErrWIPExpired) {
 		return "wip_lease"
+	}
+	if errors.Is(err, ErrUpstreamDeferred) {
+		return "upstream_deferred"
 	}
 	return execution.Reason(err)
 }

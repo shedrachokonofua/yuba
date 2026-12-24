@@ -105,7 +105,7 @@ func (n *NixOSAdapter) Apply(ctx context.Context, st config.StackConfig, art *Pl
 		for _, p := range plans {
 			verified[p.Name] = p.Candidate
 		}
-		res.OutputsSHA256 = NixOSOutputsSHA256(verified)
+		res.OutputsSHA256 = NixOSOutputsSHA256(st.Hosts, verified)
 	}
 	return res, nil
 }
@@ -281,7 +281,7 @@ func (a *nixosAttempt) recover(ctx context.Context) error {
 		}
 		select {
 		case <-ctx.Done():
-			return errors.Join(errors.New("NixOS recovery unverified"), a.record("recover", "unknown"))
+			return errors.Join(fmt.Errorf("NixOS recovery unverified: %w", ErrOutcomeUnknown), a.record("recover", "unknown"))
 		case <-time.After(2 * time.Second):
 		}
 	}

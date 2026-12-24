@@ -1,6 +1,6 @@
 # yuba
 
-**The thin, multiplayer skin on top of OpenTofu, NixOS, and Ansible.**
+**The thin, multiplayer skin on top of OpenTofu and NixOS.**
 
 > *Yuba* (湯葉) is the thin, delicate skin that forms on top of heated soy milk before it becomes tofu. `yuba` sits lightly on top of your existing OpenTofu stacks—without replacing your HCL, your state backend, or your providers.
 
@@ -18,7 +18,7 @@ You manage infrastructure from multiple laptops, parallel git worktrees, a CI/CD
 2. **They do not stop Laptop B (or Worktree 2, or an agent) from applying a stale tree and silently reverting Laptop A's live work.**
 3. Moving everything to a slow CI runner kills your local iteration loop, while running a TACO server usually means parking long-lived cloud admin credentials on a persistent VM.
 
-`yuba` fixes all three with **one static Go binary**, **no extra servers or databases to operate**, and **no rewrite of your existing OpenTofu, NixOS, or Ansible repos**.
+`yuba` fixes all three with **one static Go binary**, **no extra servers or databases to operate**, and **no rewrite of your existing OpenTofu or NixOS repos**.
 
 ```console
 # Laptop A — edit a stack, plan, approve, and close your laptop lid
@@ -83,7 +83,7 @@ $ yuba apply
 - A **multiplayer coordination layer** (git ancestry guard, fenced leases, WIP handoff, redacted audit history) backed by a few JSON objects in an S3 bucket you already have.
 - A **plan-JSON safety gate** with `patch` (default, blocks deletes/replaces) and `reconcile` (strict `main` parity) modes.
 - A **lightweight remote execution runner over SSH + `systemd`** with phase-split credentials and disconnect-safe runs.
-- A **unified CLI and read-only MCP surface** across OpenTofu, NixOS, and Ansible.
+- A **unified CLI and read-only MCP surface** across OpenTofu, NixOS, goose and VyOS.
 
 **`yuba` IS NOT:**
 - **Not a state backend** — OpenTofu keeps reading and writing its own `.tfstate` directly.
@@ -158,7 +158,7 @@ Every operational verb takes an **optional positional `[stack]`**. Omit it and `
 ## Core Concepts
 
 ### Stack & Engine
-A **stack** is an independent unit of deployment (an OpenTofu root, a NixOS flake target set, or an Ansible playbook) with its own ledger, lease, credential bindings, and optional `depends_on` edges. When a change touches multiple stacks (e.g., `core` → `apps`), `yuba` **interleaves** execution in DAG order: `plan core → apply core → plan apps → apply apps`, stopping on the first failure.
+A **stack** is an independent unit of deployment (an OpenTofu root, a NixOS flake target set, a goose migration directory, or a VyOS router) with its own ledger, lease, credential bindings, and optional `depends_on` edges. When a change touches multiple stacks (e.g., `core` → `apps`), `yuba` **interleaves** execution in DAG order: `plan core → apply core → plan apps → apply apps`, stopping on the first failure.
 
 ### Split S3 Ledger (No Server, No Database)
 Coordination lives in a few small JSON objects inside an S3 bucket you already own, namespaced by `repo_id`:
@@ -237,7 +237,7 @@ flowchart LR
     UNIT --> CACHE
     UNIT --> LOG
     UNIT -->|"S3 CAS (If-Match + fence)"| LEDGER
-    UNIT -->|"OpenTofu / NixOS / Ansible"| STATE
+    UNIT -->|"OpenTofu / NixOS / goose / VyOS"| STATE
     AG -->|"read-only ledger queries"| LEDGER
 ```
 
@@ -326,6 +326,7 @@ stateDiagram-v2
 Sending `SIGTERM` to the whole cgroup kills OpenTofu and all provider plugins simultaneously, risking corrupted or stranded state. Instead:
 
 - `yuba runs cancel <id>` — supervisor sends **one `SIGINT`** to OpenTofu (graceful stop, persists completed state).
+  A NixOS apply stops too: the host rolls back, or keeps a promotion it already finished, and the run records which. Its intent stays open until `yuba ledger repair`.
 - `yuba runs cancel --force <id>` — sends a **second `SIGINT`**.
 - `yuba runs cancel --kill <id>` — runs `systemctl stop` (`KillMode=mixed` escalates to `SIGKILL` only after `TimeoutStopSec`).
 
@@ -436,14 +437,6 @@ stacks:
     watch: ["nix/**"]
     credentials:
       apply: [ssh]
-
-  routers:
-    engine: ansible
-    playbook: ansible/playbooks/routers.yml
-    inventory: ansible/inventory/hosts.yml
-    watch: ["ansible/**"]
-    credentials:
-      apply: [ssh, vault]
 ```
 
 > **Hooks explicitly declare `on: client | runner`.** Client-side artifacts (like exporting a local kubeconfig or updating local outputs) run on your laptop after apply instead of vanishing inside a remote tmpfs.
@@ -454,14 +447,14 @@ stacks:
 
 Every engine implements the same internal interface (`Detect`, `Plan`, `Gate`, `Apply`, `Fingerprint`, `Events`), and `yuba` is explicit about what each underlying tool can and cannot guarantee:
 
-| Guarantee | `tofu` (OpenTofu ≥ 1.10) | `nixos` | `ansible` |
-|---|---|---|---|
-| **Approval binds exact execution** | ✅ Saved `plan.bin` (`sha256` verified) | ✅ With `apply_enabled: true`; otherwise `yuba apply` refuses. The plan hash covers each host's ssh key, address, running system, boot default and candidate | ❌ Preview only (`--check` skips `command`/`shell` tasks) |
-| **Delete / replace gate (`patch` mode)** | ✅ Blocks `delete`, `replace`, `forget` | N/A (the plan lists packages, unit files and other files that differ, by store path name) | ❌ Not supported by Ansible |
-| **Out-of-band drift detection** | ✅ S3 state `VersionId`/`ETag` fingerprint | ⚠️ On plan only: the candidate is compared with the host's `/run/current-system` and system profile. Nothing is compared with the ledger; an unreadable host is reported as unknown | ❌ Stateless |
-| **Provenance granularity** | Per resource address (from `apply -json`) | Per host, with a receipt for each phase | Per playbook run |
-| **Safe cancellation** | ✅ Graceful `SIGINT` ×1 | ⚠️ An interrupted activation rolls back on the host and records the result | ✅ `SIGINT` |
-| **Fenced lease & git ancestry guard** | ✅ | ✅ | ✅ |
+| Guarantee | `tofu` (OpenTofu ≥ 1.10) | `nixos` |
+|---|---|---|
+| **Approval binds exact execution** | ✅ Saved `plan.bin` (`sha256` verified) | ✅ With `apply_enabled: true`; otherwise `yuba apply` refuses. The plan hash covers each host's ssh key, address, running system, boot default and candidate |
+| **Delete / replace gate (`patch` mode)** | ✅ Blocks `delete`, `replace`, `forget` | N/A (the plan lists packages, unit files and other files that differ, by store path name) |
+| **Out-of-band drift detection** | ✅ S3 state `VersionId`/`ETag` fingerprint | ⚠️ On plan only: the candidate is compared with the host's `/run/current-system` and system profile. Nothing is compared with the ledger; an unreadable host is reported as unknown |
+| **Provenance granularity** | Per resource address (from `apply -json`) | Per host, with a receipt for each phase |
+| **Safe cancellation** | ✅ Graceful `SIGINT` ×1 | ⚠️ An interrupted activation rolls back on the host and records the result |
+| **Fenced lease & git ancestry guard** | ✅ | ✅ |
 
 ---
 
@@ -591,7 +584,7 @@ Run `yuba mcp` to expose a **strictly read-only** Model Context Protocol server 
 
 | Tool | Server required? | Where creds live | Survives laptop disconnect? | Prevents stale-tree reverts? | Engines | State hosting | Cost / License |
 |---|---|---|---|---|---|---|---|
-| **`yuba`** | Optional (SSH + systemd) | Per-phase on caller; RAM/tmpfs during run | ✅ (remote runs) | ✅ Mainline ancestry + fenced lease | OpenTofu, NixOS, Ansible | Bring your own (S3) | Apache-2.0 |
+| **`yuba`** | Optional (SSH + systemd) | Per-phase on caller; RAM/tmpfs during run | ✅ (remote runs) | ✅ Mainline ancestry + fenced lease | OpenTofu, NixOS, goose, VyOS | Bring your own (S3) | Apache-2.0 |
 | **OpenTofu + S3 lock** | No | Laptop | ❌ | ❌ (mutex only) | OpenTofu | Bring your own | MPL-2.0 |
 | **Terramate** | Optional (Cloud) | Laptop or CI | CI only | ❌ (branch/PR workflow) | OpenTofu, Terraform | Bring your own | MPL-2.0 / Commercial |
 | **Digger / OpenTaco** | Minimal orchestrator | CI runners | ✅ (CI) | PR-level lock | OpenTofu, Terraform | Bring your own | Apache-2.0 / Commercial |
@@ -627,7 +620,6 @@ Run `yuba mcp` to expose a **strictly read-only** Model Context Protocol server 
 - [x] OpenTofu adapter (`plan`, `apply` patch gate, `reconcile`, 2-phase `--fast`, `apply -json` partial provenance)
 - [x] Auto-WIP snapshots (`refs/yuba/wip/<stack>`), `gitleaks` gate, `yuba resume`, `yuba wip drop`
 - [x] Remote runner (`yuba runner ssh` + `yuba runner supervise` + `yuba-run@.service` + NixOS module + `yuba runs`)
-- [x] Ansible adapter
 - [x] NixOS preview against the running host
 - [x] NixOS apply, opt-in per stack (test activation with a rollback watchdog on the host)
 - [x] Read-only `yuba mcp` server

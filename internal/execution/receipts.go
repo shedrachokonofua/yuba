@@ -102,6 +102,11 @@ func (s *Session) Apply(adapter engine.Adapter, st config.StackConfig, art *engi
 		if s.plannedNoop {
 			phase = "verify_noop"
 		}
+		if errors.Is(err, engine.ErrOutcomeUnknown) {
+			// Finishing would clear the intent and let the next run repeat it.
+			s.Record.Outcome, s.Record.Reason = "unknown", engine.FailureReason(err)
+			return res, errors.Join(err, s.Checkpoint(st.Engine, phase, "unknown"))
+		}
 		outcome := "succeeded"
 		if err != nil {
 			outcome = "failed"

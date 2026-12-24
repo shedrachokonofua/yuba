@@ -3,6 +3,7 @@ package runner
 import (
 	"context"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"testing"
@@ -65,5 +66,54 @@ func TestStopWaitsForRecovery(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("did not stop")
+	}
+}
+
+type stoppableExecutor struct {
+	recoveringExecutor
+	stop bool
+}
+
+func (e *stoppableExecutor) StopOnCancel() bool         { return e.stop }
+func (e *stoppableExecutor) Noop() bool                 { return false }
+func (e *stoppableExecutor) LeaseDone() <-chan struct{} { return nil }
+
+func TestCancelStopsOnlyARecoverableApply(t *testing.T) {
+	for _, stop := range []bool{true, false} {
+		e := &stoppableExecutor{recoveringExecutor{applying: make(chan struct{})}, stop}
+		s := NewSupervisor("r", "", filepath.Join(t.TempDir(), "log"), e)
+		ctx, end := context.WithCancel(context.Background())
+		defer end()
+		go s.runLifecycle(ctx, &SubmitMsg{RunID: "r", Mode: engine.ModePatch, ApprovalTTL: time.Minute})
+		for until := time.Now().Add(5 * time.Second); s.snapshotStatus().State != StateAwaiting; time.Sleep(time.Millisecond) {
+			if time.Now().After(until) {
+				t.Fatal("no plan")
+			}
+		}
+		if err := s.tryApprove(ApproveMsg{PlanSHA256: "deadbeef1234"}); err != nil {
+			t.Fatal(err)
+		}
+		<-e.applying
+		client, server := net.Pipe()
+		go s.handleConn(ctx, server)
+		if err := WriteFrame(client, FrameCancel, CancelMsg{RunID: "r", Mode: "graceful"}); err != nil {
+			t.Fatal(err)
+		}
+		if typ, _, err := ReadFrame(client); err != nil || typ != FrameStatus {
+			t.Fatalf("cancel reply %d %v", typ, err)
+		}
+		client.Close()
+		select {
+		case <-s.doneCh:
+			if !stop || !e.recovered {
+				t.Fatalf("stop=%t recovered=%t", stop, e.recovered)
+			}
+		case <-time.After(300 * time.Millisecond):
+			if stop {
+				t.Fatal("cancel ignored")
+			}
+			end()
+			<-s.doneCh
+		}
 	}
 }

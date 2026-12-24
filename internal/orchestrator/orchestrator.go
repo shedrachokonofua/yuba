@@ -31,11 +31,16 @@ var ErrWIPBlocked = errors.New("blocked by active WIP")
 // active (non-expired) WIP; CLI maps this typed outcome to exit code 2.
 var ErrWIPDeferred = errors.New("deferred due to active WIP")
 
+// ErrUpstreamDeferred indicates a migration was held back because its NixOS
+// stack has unapplied work in this invocation. The CLI exits 2, as for WIP.
+var ErrUpstreamDeferred = errors.New("deferred until its NixOS upstream is applied")
+
 // ErrWIPExpired indicates a WIP lease has exceeded its configured TTL (>24h default)
 // and must be resolved or renewed (`yuba wip renew`); escalates to exit code 1 (never auto-cleared).
 var ErrWIPExpired = errors.New("WIP lease expired")
 
 type Options struct {
+	declined    map[string]bool // stacks whose approval was refused at the prompt
 	proof       execution.Proof
 	Mode        engine.Mode
 	Fast        bool
@@ -156,7 +161,8 @@ func (o *Orchestrator) RunStacks(ctx context.Context, stackArgs []string, opts O
 		fmt.Fprintln(opts.Out, "yuba: all stacks up to date — nothing to do")
 		return nil
 	}
-	var deferredWIP []string
+	var deferredWIP, waiting []string
+	opts.declined = map[string]bool{}
 	failedStacks := map[string]error{}
 	var firstHardErr error
 
@@ -224,13 +230,17 @@ func (o *Orchestrator) RunStacks(ctx context.Context, stackArgs []string, opts O
 			continue
 		}
 
-		// The host may still run an older verified generation. A migration must
-		// not go ahead of the activation this invocation put off.
-		if st.Engine == "goose" && slices.Contains(deferredWIP, st.Goose.ActivationStack) {
-			decision(ctx, stName, "skipped", "deferred dependency")
-			fmt.Fprintf(opts.Out, "⚠ stack %s: deferred because upstream %s was deferred\n", stName, st.Goose.ActivationStack)
-			deferredWIP = append(deferredWIP, stName)
-			continue
+		if st.Engine == "goose" && opts.Mode != engine.ModePlan {
+			why, err := o.upstreamHeld(ctx, st.Goose.ActivationStack, sha, deferredWIP, opts)
+			if err != nil {
+				return err
+			}
+			if why != "" {
+				decision(ctx, stName, "skipped", "deferred dependency")
+				fmt.Fprintf(opts.Out, "⚠ stack %s: deferred because upstream %s %s\n", stName, st.Goose.ActivationStack, why)
+				waiting = append(waiting, stName)
+				continue
+			}
 		}
 
 		if err := ctx.Err(); err != nil {
@@ -259,10 +269,43 @@ func (o *Orchestrator) RunStacks(ctx context.Context, stackArgs []string, opts O
 	if firstHardErr != nil {
 		return firstHardErr
 	}
+	var deferred []error
 	if len(deferredWIP) > 0 {
-		return fmt.Errorf("%w: %d stack(s) deferred (%s)", ErrWIPDeferred, len(deferredWIP), strings.Join(deferredWIP, ", "))
+		deferred = append(deferred, fmt.Errorf("%w: %d stack(s) deferred (%s)", ErrWIPDeferred, len(deferredWIP), strings.Join(deferredWIP, ", ")))
 	}
-	return nil
+	if len(waiting) > 0 {
+		deferred = append(deferred, fmt.Errorf("%w: %s", ErrUpstreamDeferred, strings.Join(waiting, ", ")))
+	}
+	return errors.Join(deferred...)
+}
+
+// upstreamHeld says why this invocation left a NixOS stack unapplied, if it
+// did. Its host may still run an older verified generation, and a migration
+// must not go ahead of the activation that was put off.
+func (o *Orchestrator) upstreamHeld(ctx context.Context, name, headSHA string, deferred []string, opts Options) (string, error) {
+	switch {
+	case slices.Contains(deferred, name):
+		return "was deferred", nil
+	case opts.declined[name]:
+		return "was declined", nil
+	case !opts.SkipLocal || o.Cfg.Stacks[name].Run != "local":
+		return "", nil
+	}
+	dirty, err := o.Repo.IsDirty(ctx)
+	if err != nil {
+		return "", err
+	}
+	var files []string
+	if dirty {
+		if files, err = o.Repo.ChangedFiles(ctx, headSHA); err != nil {
+			return "", err
+		}
+	}
+	needs, reason, err := o.stackNeedsRun(ctx, name, headSHA, dirty, files)
+	if err != nil || !needs {
+		return "", err
+	}
+	return "was skipped with work waiting (" + reason + ")", nil
 }
 
 // SelectChangedStacks inspects each stack's S3 ledger head against HEAD (and working tree if dirty)
@@ -757,8 +800,13 @@ func (o *Orchestrator) validateStackGuards(
 		}
 	}
 	// 4. Output-hash-aware upstream WIP check: defer downstream ONLY when upstream WIP has divergent/unverified outputs.
-	if !opts.TakeWIP {
+	// --take accepts that risk for a revertible stack, never for a migration:
+	// it would run on a host generation that mainline is about to replace.
+	if !opts.TakeWIP || st.Engine == "goose" {
 		for _, dep := range st.DependsOn {
+			if opts.TakeWIP && dep != st.Goose.ActivationStack {
+				continue
+			}
 			depHead, _, derr := o.Store.GetHead(ctx, dep)
 			if errors.Is(derr, ledger.ErrNotFound) {
 				continue
@@ -886,7 +934,7 @@ func (o *Orchestrator) runLocal(
 				return nil
 			}
 		}
-		if err := session.RequireUpstream(&st, o.Cfg.Stacks); err != nil {
+		if err := session.Admit(&st, o.Cfg.Stacks); err != nil {
 			return err
 		}
 		// Publish immutable per-run WIP snapshot ONLY after holding the lease and passing guards.
@@ -1022,6 +1070,7 @@ func (o *Orchestrator) runLocal(
 	if !opts.AutoApprove && o.Cfg.Defaults.Approval != "auto" {
 		if !confirm(opts.In, opts.Out, fmt.Sprintf("Mint apply credentials and apply (%s)? [y/N]: ", opts.Mode)) {
 			current(ctx).set("outcome", "declined")
+			opts.declined[stackName] = true
 			fmt.Fprintln(opts.Out, "aborted.")
 			return nil
 		}
@@ -1172,6 +1221,7 @@ func (o *Orchestrator) runRemote(
 	if !opts.AutoApprove && o.Cfg.Defaults.Approval != "auto" {
 		if !confirm(opts.In, opts.Out, "Mint apply credentials and approve remote run? [y/N]: ") {
 			current(ctx).set("outcome", "declined")
+			opts.declined[stackName] = true
 			_, _ = client.Cancel(ctx, runID, "graceful")
 			return nil
 		}

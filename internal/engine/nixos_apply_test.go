@@ -131,9 +131,25 @@ func TestNixOSOutputsRequireFullVerifiedRun(t *testing.T) {
 	p.Status = HostUnchanged
 	p.Candidate = sp('a', "system")
 	p.Running, p.Profile, p.Boot = p.Candidate, p.Candidate, p.Candidate
-	want := NixOSOutputsSHA256(map[string]string{"web": p.Candidate})
-	if want == "" || want == NixOSOutputsSHA256(map[string]string{"other": p.Candidate}) || want == NixOSOutputsSHA256(map[string]string{"web": sp('b', "system")}) {
+	web := map[string]string{"web": p.Candidate}
+	want := NixOSOutputsSHA256(st.Hosts, web)
+	if want == "" || want == NixOSOutputsSHA256(map[string]config.Host{"other": h}, map[string]string{"other": p.Candidate}) ||
+		want == NixOSOutputsSHA256(st.Hosts, map[string]string{"web": sp('b', "system")}) {
 		t.Fatal("digest lost host or generation")
+	}
+	for name, change := range map[string]func(*config.Host){
+		"address":  func(h *config.Host) { h.Address = "root@replacement" },
+		"port":     func(h *config.Host) { h.Port = 2222 },
+		"host key": func(h *config.Host) { h.HostKey = "ssh-ed25519 BBBB" },
+	} {
+		moved := h
+		change(&moved)
+		if got := NixOSOutputsSHA256(map[string]config.Host{"web": moved}, web); got == "" || got == want {
+			t.Errorf("digest does not bind the %s", name)
+		}
+	}
+	if h.Port = 22; NixOSOutputsSHA256(map[string]config.Host{"web": h}, web) != want {
+		t.Error("an explicit default port changed the digest")
 	}
 	bin := t.TempDir()
 	if err := os.WriteFile(filepath.Join(bin, "ssh"), []byte("#!/bin/sh\ncat >/dev/null\n"), 0700); err != nil {

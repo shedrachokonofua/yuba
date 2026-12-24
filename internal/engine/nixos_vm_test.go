@@ -246,7 +246,7 @@ echo "timeout race rejected expired confirm deadline=$deadline state=$phase"
 	if mode == "unchanged" && (len(result.AppliedAddrs) != 0 || admin(stateDigest) != originalState) {
 		t.Fatal("no-op modified state")
 	}
-	if err == nil && result.OutputsSHA256 != NixOSOutputsSHA256(map[string]string{"guest": plan.Candidate}) {
+	if err == nil && result.OutputsSHA256 != NixOSOutputsSHA256(st.Hosts, map[string]string{"guest": plan.Candidate}) {
 		t.Fatal("missing verified generation evidence")
 	}
 	if err != nil {
