@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -145,7 +144,7 @@ func (o *Orchestrator) RunStacks(ctx context.Context, stackArgs []string, opts O
 	// Asked for by name, a preview-only stack is refused before anything runs.
 	if opts.Mode != engine.ModePlan && !opts.Changed && len(stackArgs) > 0 {
 		for _, name := range targets {
-			if engine.PreviewOnly(o.Cfg.Stacks[name].Engine) {
+			if o.Cfg.Stacks[name].PreviewOnly() {
 				return fmt.Errorf("stack %s: %w", name, engine.ErrPreviewOnly)
 			}
 		}
@@ -204,7 +203,7 @@ func (o *Orchestrator) RunStacks(ctx context.Context, stackArgs []string, opts O
 			fmt.Fprintf(opts.Out, "stack %s: selected after upstream run (%s)\n", stName, reason)
 		}
 		// Picked up by change detection, it must not stop the other stacks.
-		if opts.Mode != engine.ModePlan && engine.PreviewOnly(st.Engine) {
+		if opts.Mode != engine.ModePlan && st.PreviewOnly() {
 			decision(ctx, stName, "skipped", "preview only")
 			fmt.Fprintf(opts.Out, "⚠ stack %s: not applied: %v\n", stName, engine.ErrPreviewOnly)
 			continue
@@ -985,7 +984,7 @@ func (o *Orchestrator) runLocal(
 		return nil
 	}
 	session.Planned(art, sum)
-	if sum.IsNoOp() {
+	if session.SkipApply() {
 		// Record verified no-op convergence in the ledger so --changed stops re-planning this stack.
 		var liveOutHash string
 		if hasher, ok := adp.(engine.OutputsHasher); ok {
@@ -1038,39 +1037,24 @@ func (o *Orchestrator) runLocal(
 		return err
 	}
 	endApply := phase(ctx, "apply")
-	applyRes, applyErr := adp.Apply(ctx, st, art, engine.ApplyOptions{
+	applyRes, applyErr := session.Apply(adp, st, art, engine.ApplyOptions{
 		WorkDir: execDir,
 		Env:     applyEnv,
 		Out:     opts.Out,
-	})
-
+	}, nil)
 	endApply(applyErr)
 	if applyRes != nil {
 		current(ctx).set("applied_count", len(applyRes.AppliedAddrs))
 		current(ctx).set("failed_count", len(applyRes.FailedAddrs))
 	}
-	if err := session.Finish(applyRes, applyErr, false); err != nil {
-		if session.Record.Outcome == "partial" {
-			current(ctx).set("outcome", "partial")
+	if applyErr != nil {
+		if session.Record.Outcome != "" {
+			current(ctx).set("outcome", session.Record.Outcome)
 		}
-		return err
+		return applyErr
 	}
-	current(ctx).set("outcome", "applied")
+	current(ctx).set("outcome", session.Record.Outcome)
 	finishedAt := session.Record.FinishedAt
-	// Execute client-side post_apply hooks.
-	for _, hook := range st.Hooks.PostApply {
-		if hook.On != "client" {
-			continue
-		}
-		hcmd := exec.CommandContext(ctx, hook.Run[0], hook.Run[1:]...)
-		hcmd.Dir = o.Cfg.RepoRoot
-		hcmd.Stdout = opts.Out
-		hcmd.Stderr = opts.Out
-		if herr := hcmd.Run(); herr != nil {
-			current(ctx).set("reason", "post_apply_hook")
-			return fmt.Errorf("post_apply client hook %v: %w", hook.Run, herr)
-		}
-	}
 
 	fmt.Fprintf(opts.Out, "✓ %s complete (%s) · run %s · sha %s\n", opts.Mode, finishedAt.Sub(startedAt).Round(100*time.Millisecond), runID, shortSHA(headSHA))
 	return nil
@@ -1200,9 +1184,28 @@ func (o *Orchestrator) runRemote(
 		current(ctx).set("reason", "approval_transport")
 		return err
 	}
-	fmt.Fprintf(opts.Out, "✓ approved remote run %s (safe to disconnect; re-attach with `yuba runs tail %s`)\n", runID, runID)
+	fmt.Fprintf(opts.Out, "✓ approved remote run %s (keep connected for client hooks)\n", runID)
 	endApply := phase(ctx, "remote_apply")
 	finalSt, err := client.Tail(ctx, runID, stMsg.LogOffset, opts.Out, nil)
+	lastHook := -1
+	for err == nil && finalSt.State == runner.StateVerifying {
+		i := finalSt.HookIndex
+		// Run only a known, local client command, never an argv from a remote peer.
+		if finalSt.RunID != runID || finalSt.Stack != stackName || finalSt.PlanSHA256 != gotSummary.Summary.PlanSHA256 ||
+			i < 0 || i <= lastHook || i >= len(st.Hooks.PostApply) || st.Hooks.PostApply[i].On != "client" {
+			err = errors.New("unexpected remote request for post_apply verification")
+			break
+		}
+		lastHook = i
+		hookErr := o.checkCheckout(ctx, headSHA, snap)
+		if hookErr == nil {
+			hookErr = execution.RunHook(ctx, st.Hooks.PostApply[i], o.Cfg.RepoRoot, opts.Out)
+		}
+		if _, err = client.Verify(ctx, runner.VerifyMsg{RunID: runID, PlanSHA256: finalSt.PlanSHA256, Index: i, Passed: hookErr == nil}); err != nil {
+			break
+		}
+		finalSt, err = client.Tail(ctx, runID, finalSt.LogOffset, opts.Out, nil)
+	}
 	if err == nil && finalSt.State != runner.StateSucceeded {
 		endApply(errors.New("remote apply failed"))
 	} else {
@@ -1238,6 +1241,11 @@ func printSummary(w io.Writer, sum *engine.PlanSummary, viols []engine.GateViola
 		preview, shortSHA(sum.PlanSHA256), sum.Add, sum.Change, sum.Destroy, sum.Replace)
 	for _, c := range sum.Changes {
 		fmt.Fprintf(w, "  %-14s %s\n", strings.Join(c.Actions, "/"), c.Address)
+		if c.Type == "vyos.config" || c.Address == "vyos.config" {
+			for _, path := range c.Attributes {
+				fmt.Fprintf(w, "    %s\n", path)
+			}
+		}
 	}
 	if sum.Unknown > 0 {
 		fmt.Fprintf(w, "  ⚠ %d target(s) could not be read: their state is unknown\n", sum.Unknown)

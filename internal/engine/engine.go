@@ -20,7 +20,7 @@ const (
 )
 
 // PlanArtifact is an engine-specific handle bound to the exact reviewed preview
-// (saved plan.bin for tofu, host baselines and built systems for nixos, playbook preview for ansible).
+// (e.g., a saved OpenTofu plan or exact NixOS closure).
 type PlanArtifact struct {
 	Data            []byte `json:"-"` // Local engine payload, never serialized to the ledger or sent to clients.
 	FullRefresh     bool   // full, refreshed plan with no opaque CLI overrides
@@ -45,8 +45,8 @@ type PlanSummary struct {
 	StructuralWhy    []string                `json:"structural_reasons,omitempty"`
 	Changes          []ledger.RedactedChange `json:"changes,omitempty"`
 	PlanSHA256       string                  `json:"plan_sha256,omitempty"`
-	PreviewOnly      bool                    `json:"preview_only,omitempty"` // true for Ansible and NixOS
-	Hosts            []HostPlan              `json:"hosts,omitempty"`        // NixOS only
+	PreviewOnly      bool                    `json:"preview_only,omitempty"`
+	Hosts            []HostPlan              `json:"hosts,omitempty"` // NixOS only
 }
 
 // IsNoOp reports whether the plan makes zero resource, structural, or output changes.
@@ -103,7 +103,7 @@ type GateViolation struct {
 	Reason  string
 }
 
-// Adapter is the unified engine interface implemented by tofu, nixos, and ansible.
+// Adapter binds a reviewed plan to the corresponding engine operation.
 type Adapter interface {
 	Name() string
 	Version(ctx context.Context, env map[string]string) (string, error)
@@ -118,8 +118,6 @@ func New(engineName string) (Adapter, error) {
 		return &TofuAdapter{}, nil
 	case "nixos":
 		return &NixOSAdapter{}, nil
-	case "ansible":
-		return &AnsibleAdapter{}, nil
 	default:
 		return nil, fmt.Errorf("unsupported engine %q", engineName)
 	}

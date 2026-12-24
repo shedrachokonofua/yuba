@@ -195,7 +195,7 @@ func (h Host) ValidateSSH() error {
 
 type StackConfig struct {
 	ApplyEnabled  bool              `yaml:"apply_enabled"` // Explicit opt-in for non-Tofu engines.
-	Engine        string            `yaml:"engine"`        // tofu | nixos | ansible
+	Engine        string            `yaml:"engine"`        // tofu | nixos | goose | vyos
 	Dir           string            `yaml:"dir"`
 	StateBucket   string            `yaml:"state_bucket"`
 	StateKey      string            `yaml:"state_key"`
@@ -203,8 +203,6 @@ type StackConfig struct {
 	Flake         string            `yaml:"flake"`
 	BuildStore    string            `yaml:"build_store"`
 	Hosts         map[string]Host   `yaml:"hosts"`
-	Playbook      string            `yaml:"playbook"`
-	Inventory     string            `yaml:"inventory"`
 	DependsOn     []string          `yaml:"depends_on"`
 	Watch         []string          `yaml:"watch"`
 	Inputs        []InputRepo       `yaml:"inputs"`
@@ -215,6 +213,9 @@ type StackConfig struct {
 	Gate          GateConfig        `yaml:"gate"`
 	Hooks         HooksConfig       `yaml:"hooks"`
 }
+
+// PreviewOnly keeps each new target gated until its apply path is enabled.
+func (s StackConfig) PreviewOnly() bool { return s.Engine != "tofu" && !s.ApplyEnabled }
 
 func (s StackConfig) ParsedMaxDuration(def time.Duration) time.Duration {
 	if s.MaxDuration == "" {
@@ -424,10 +425,6 @@ func (c *Config) Validate() error {
 				if err := h.ValidateSSH(); err != nil {
 					return fmt.Errorf("stack %q host %q: %w", name, hn, err)
 				}
-			}
-		case "ansible":
-			if st.Playbook == "" {
-				return fmt.Errorf("stack %q (ansible): playbook is required", name)
 			}
 		default:
 			return fmt.Errorf("stack %q: unsupported engine %q", name, st.Engine)

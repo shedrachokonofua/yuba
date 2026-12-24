@@ -34,15 +34,17 @@ const (
 	FrameStatus  FrameType = 8
 	FrameError   FrameType = 9
 	FrameList    FrameType = 10
+	FrameVerify  FrameType = 11
 )
 
 const maxFrameBytes = 128 * 1024 * 1024 // 128 MiB cap
 
 type HelloMsg struct {
-	Fenced  bool   `json:"fenced,omitempty"`
-	Proto   int    `json:"proto"`
-	Role    string `json:"role,omitempty"`
-	Version string `json:"version,omitempty"`
+	Receipts bool   `json:"receipts,omitempty"`
+	Fenced   bool   `json:"fenced,omitempty"`
+	Proto    int    `json:"proto"`
+	Role     string `json:"role,omitempty"`
+	Version  string `json:"version,omitempty"`
 }
 
 func versionLabel(v string) string {
@@ -60,6 +62,8 @@ func formatProtoMismatch(clientProto int, clientVersion string, runnerProto int,
 }
 
 type SubmitMsg struct {
+	Receipts       bool                 `json:"receipts,omitempty"`
+	ClientHook     execution.ClientHook `json:"-"`
 	Proof          execution.Proof      `json:"proof"`
 	Approver       ledger.Actor         `json:"-"`
 	RunID          string               `json:"run_id"`
@@ -113,7 +117,18 @@ type CancelMsg struct {
 	Mode  string `json:"mode"` // "graceful" | "force" | "kill"
 }
 
+// VerifyMsg only acknowledges an existing client hook for the approved plan.
+// The bridge derives actor identity from the SSH session.
+type VerifyMsg struct {
+	RunID      string `json:"run_id"`
+	PlanSHA256 string `json:"plan_sha256"`
+	Index      int    `json:"index"`
+	Passed     bool   `json:"passed"`
+	KeyID      string `json:"key_id,omitempty"`
+}
+
 type StatusMsg struct {
+	HookIndex  int                 `json:"hook_index,omitempty"`
 	Reason     string              `json:"reason,omitempty"`
 	Partial    bool                `json:"partial,omitempty"`
 	RunID      string              `json:"run_id"`
@@ -140,6 +155,7 @@ const (
 	StatePlanning  RunState = "PLANNING"
 	StateAwaiting  RunState = "AWAITING"
 	StateApplying  RunState = "APPLYING"
+	StateVerifying RunState = "VERIFYING"
 	StateSucceeded RunState = "SUCCEEDED"
 	StateFailed    RunState = "FAILED"
 	StateCancelled RunState = "CANCELLED"

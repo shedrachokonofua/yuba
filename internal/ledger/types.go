@@ -51,6 +51,7 @@ func (w *WIPLease) IsExpired(now time.Time) bool {
 
 // Intent records an in-flight apply before mutation begins (crash safety).
 type Intent struct {
+	Receipts     []Receipt `json:"receipts,omitempty"`
 	InvocationID string    `json:"invocation_id,omitempty"`
 	PlanSHA256   string    `json:"plan_sha256,omitempty"`
 	BaseSHA      string    `json:"base_sha,omitempty"`
@@ -73,6 +74,7 @@ type ResourceProvenance struct {
 
 // Head is the compact, CAS-updated pointer for a stack (`head.json`).
 type Head struct {
+	PostApplyDue            bool                          `json:"post_apply_due,omitempty"`
 	PendingAudit            *RunRecord                    `json:"pending_audit,omitempty"`
 	AppliedDigest           string                        `json:"applied_digest,omitempty"`
 	RepoID                  string                        `json:"repo_id"`
@@ -134,8 +136,19 @@ type RedactedChange struct {
 	Attributes []string `json:"attributes,omitempty"`
 }
 
+// Receipt records one observation at the mutation boundary. The enclosing
+// intent/run binds the ordered sequence to the plan, actor and fencing token.
+// Never store command text, arguments, secrets or provider output here.
+type Receipt struct {
+	Target  string    `json:"target"`
+	Phase   string    `json:"phase"`
+	Outcome string    `json:"outcome"`
+	At      time.Time `json:"at"`
+}
+
 // RunRecord is written immutably once per run (`runs/r_<id>.json`, If-None-Match: *).
 type RunRecord struct {
+	Receipts         []Receipt        `json:"receipts,omitempty"`
 	Stacks           []StackOutcome   `json:"stacks,omitempty"`
 	InvocationID     string           `json:"invocation_id,omitempty"`
 	Outcome          string           `json:"outcome,omitempty"`

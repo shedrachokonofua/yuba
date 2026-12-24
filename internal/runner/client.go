@@ -121,12 +121,13 @@ func (b *limitedBuffer) String() string {
 }
 
 type sshConn struct {
-	fenced bool
-	cmd    *exec.Cmd
-	stdin  io.WriteCloser
-	stdout io.ReadCloser
-	stderr *limitedBuffer
-	closed bool
+	fenced   bool
+	receipts bool
+	cmd      *exec.Cmd
+	stdin    io.WriteCloser
+	stdout   io.ReadCloser
+	stderr   *limitedBuffer
+	closed   bool
 }
 
 func (sc *sshConn) closeGraceful(grace time.Duration) error {
@@ -259,6 +260,7 @@ func (c *SSHClient) open(ctx context.Context) (*sshConn, error) {
 	}
 
 	sc.fenced = srvHello.Fenced
+	sc.receipts = srvHello.Receipts
 	return sc, nil
 }
 
@@ -271,6 +273,10 @@ func (c *SSHClient) Submit(ctx context.Context, sub SubmitMsg) (*StatusMsg, erro
 	if sub.Mode != "" && sub.Mode != "plan" && !sc.fenced {
 		return nil, errors.New("runner lacks fenced execution support; upgrade runner before applying")
 	}
+	if sub.Mode != "" && sub.Mode != "plan" && !sc.receipts {
+		return nil, errors.New("runner lacks apply receipts; upgrade the runner before applying")
+	}
+	sub.Receipts = true
 	if err := WriteFrame(sc.stdin, FrameSubmit, sub); err != nil {
 		waitErr := sc.closeGraceful(defaultCloseWait)
 		return nil, formatTransportErr("runner submit write failed", c.Target.SSH, err, waitErr, sc.stderr.String())
@@ -292,6 +298,18 @@ func (c *SSHClient) Approve(ctx context.Context, msg ApproveMsg) (*StatusMsg, er
 		return nil, formatTransportErr("runner approve write failed", c.Target.SSH, err, waitErr, sc.stderr.String())
 	}
 	return c.readStatusOrErr(sc, "runner approve failed")
+}
+
+func (c *SSHClient) Verify(ctx context.Context, msg VerifyMsg) (*StatusMsg, error) {
+	sc, err := c.open(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = sc.closeGraceful(defaultCloseWait) }()
+	if err := WriteFrame(sc.stdin, FrameVerify, msg); err != nil {
+		return nil, err
+	}
+	return c.readStatusOrErr(sc, "runner verification failed")
 }
 
 func (c *SSHClient) Status(ctx context.Context, runID string) (*StatusMsg, error) {

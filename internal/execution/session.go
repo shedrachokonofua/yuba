@@ -56,15 +56,16 @@ func Capture(ctx context.Context, s ledger.Store, stack string, deps []string) (
 }
 
 type Session struct {
-	planPath              string
-	verified              bool
-	Store                 ledger.Store
-	Guard                 *ledger.Guard
-	Proof                 Proof
-	Dependencies          []string
-	Record                ledger.RunRecord
-	WIP                   *ledger.WIPLease
-	StateBucket, StateKey string
+	planPath                  string
+	verified                  bool
+	plannedNoop, postApplyDue bool
+	Store                     ledger.Store
+	Guard                     *ledger.Guard
+	Proof                     Proof
+	Dependencies              []string
+	Record                    ledger.RunRecord
+	WIP                       *ledger.WIPLease
+	StateBucket, StateKey     string
 }
 
 func (s *Session) check() error {
@@ -108,6 +109,7 @@ func (s *Session) Open() error {
 	if tag != s.Proof.Heads[r.Stack] {
 		return ErrChanged
 	}
+	s.postApplyDue = h.PostApplyDue
 	if h.PendingAudit != nil {
 		return s.flush(h.PendingAudit)
 	}
@@ -152,6 +154,7 @@ func (s *Session) Planned(art *engine.PlanArtifact, summary *engine.PlanSummary)
 	r.EngineVersion, r.Targeted, r.PlanSHA256 = art.EngineVersion, art.Targeted, art.SHA256
 	s.planPath = art.Path
 	r.Changes = summary.Changes
+	s.plannedNoop = summary.IsNoOp()
 	s.verified = art.FullRefresh && !art.Targeted && !summary.PreviewOnly && summary.IsNoOp()
 }
 
@@ -190,6 +193,9 @@ func (s *Session) Begin(approver ledger.Actor) error {
 // Finish persists the outcome and a replayable receipt in the same CAS.
 // A failed CAS leaves the original intent intact. Never retry the engine here.
 func (s *Session) Finish(res *engine.ApplyResult, applyErr error, noop bool) error {
+	if noop && s.postApplyDue {
+		return ErrPostApply
+	}
 	if noop {
 		if err := s.check(); err != nil {
 			return err
@@ -202,7 +208,7 @@ func (s *Session) Finish(res *engine.ApplyResult, applyErr error, noop bool) err
 	r := &s.Record
 	r.FinishedAt = time.Now().UTC()
 	r.Status, r.Outcome = "SUCCEEDED", "applied"
-	if noop {
+	if noop || s.plannedNoop {
 		r.Outcome = "noop"
 	}
 	if res != nil {
@@ -213,6 +219,9 @@ func (s *Session) Finish(res *engine.ApplyResult, applyErr error, noop bool) err
 		r.Status, r.Outcome, r.Reason = "FAILED", "failed", engine.FailureReason(applyErr)
 		if len(r.AppliedAddrs) > 0 {
 			r.Outcome = "partial"
+		}
+		if errors.Is(applyErr, ErrPostApply) {
+			r.Outcome, r.Reason = "unverified", "post_apply_hook"
 		}
 		r.Error = r.Reason // never persist provider output
 	}
@@ -252,11 +261,18 @@ func (s *Session) Finish(res *engine.ApplyResult, applyErr error, noop bool) err
 		for _, addr := range r.AppliedAddrs {
 			h.Resources[addr] = ledger.ResourceProvenance{LastSHA: r.BaseSHA, RunID: r.RunID, Action: r.Mode, Actor: r.Actor, AppliedAt: r.FinishedAt}
 		}
+		if errors.Is(applyErr, ErrPostApply) {
+			h.PostApplyDue = true
+			h.RecoveryDebt = fmt.Sprintf("post_apply failed at %.8s (run %s)", r.BaseSHA, r.RunID)
+			h.LiveOutputsSHA256 = ""
+			return nil
+		}
 		if applyErr != nil {
 			h.RecoveryDebt = fmt.Sprintf("apply failed at %.8s (run %s)", r.BaseSHA, r.RunID)
 			h.LiveOutputsSHA256 = ""
 			return nil
 		}
+		h.PostApplyDue = false
 		if r.Engine == "tofu" {
 			h.LiveOutputsSHA256 = ""
 		}
@@ -302,6 +318,10 @@ func Reason(err error) string {
 		return "lease_lost"
 	case errors.Is(err, ledger.ErrLeaseHeld):
 		return "lease_held"
+	case errors.Is(err, ErrPostApply):
+		return "post_apply_hook"
+	case errors.Is(err, ErrReceipt):
+		return "receipt_incomplete"
 	case errors.Is(err, ErrAudit):
 		return "audit_incomplete"
 	case errors.Is(err, ledger.ErrCASConflict):

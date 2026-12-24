@@ -46,6 +46,8 @@ type Supervisor struct {
 	startedAt  time.Time
 	updatedAt  time.Time
 
+	hookIndex int
+	verified  chan bool
 	approveCh chan ApproveMsg
 	cancelCh  chan string
 	doneCh    chan struct{}
@@ -181,6 +183,18 @@ func (s *Supervisor) handleConn(ctx context.Context, conn net.Conn) {
 			}
 			_ = WriteFrame(conn, FrameStatus, s.snapshotStatus())
 
+		case FrameVerify:
+			var msg VerifyMsg
+			if err := json.Unmarshal(body, &msg); err != nil {
+				_ = WriteFrame(conn, FrameError, ErrorMsg{Code: "bad_request", Message: err.Error()})
+				continue
+			}
+			if err := s.verify(msg); err != nil {
+				_ = WriteFrame(conn, FrameError, ErrorMsg{Code: "verification_rejected", Message: err.Error()})
+				continue
+			}
+			_ = WriteFrame(conn, FrameStatus, s.snapshotStatus())
+
 		case FrameCancel:
 			var msg CancelMsg
 			_ = json.Unmarshal(body, &msg)
@@ -258,6 +272,53 @@ func (s *Supervisor) tryApprove(msg ApproveMsg) error {
 	default:
 		return errors.New("approval channel busy")
 	}
+}
+
+func (s *Supervisor) verify(msg VerifyMsg) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.state != StateVerifying || s.verified == nil || s.artifact == nil || s.approvedBy == nil ||
+		msg.RunID != s.RunID || msg.Index != s.hookIndex || msg.PlanSHA256 != s.artifact.SHA256 ||
+		msg.KeyID != s.approvedBy.KeyID {
+		return errors.New("verification does not match the pending client hook")
+	}
+	s.verified <- msg.Passed
+	s.verified, s.state, s.updatedAt = nil, StateApplying, time.Now().UTC()
+	return nil
+}
+
+func (s *Supervisor) clientHook(ctx context.Context, index int) error {
+	reply := make(chan bool, 1)
+	s.mu.Lock()
+	s.state, s.hookIndex, s.verified, s.updatedAt = StateVerifying, index, reply, time.Now().UTC()
+	s.mu.Unlock()
+	ttl := s.submitReq.ApprovalTTL
+	if ttl <= 0 {
+		ttl = 15 * time.Minute
+	}
+	timer := time.NewTimer(ttl)
+	defer timer.Stop()
+	select {
+	case ok := <-reply:
+		if ok {
+			return nil
+		}
+		return execution.ErrPostApply
+	case <-s.cancelCh:
+	case <-ctx.Done():
+	case <-timer.C:
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	// A matching reply may have won the race while we waited for the lock.
+	if s.verified == nil {
+		if <-reply {
+			return nil
+		}
+		return execution.ErrPostApply
+	}
+	s.verified, s.state = nil, StateApplying
+	return execution.ErrUnconfirmed
 }
 
 func (s *Supervisor) runLifecycle(ctx context.Context, req *SubmitMsg) {
@@ -370,6 +431,7 @@ func (s *Supervisor) runLifecycle(ctx context.Context, req *SubmitMsg) {
 	}
 
 	req.Approver = approval.Actor
+	req.ClientHook = s.clientHook
 	// Phase 2: APPLY using freshly minted ApplyCreds received in ApproveMsg.
 	res, applyErr := s.Executor.RunApply(runCtx, req, art, approval.ApplyCreds, logFile)
 	// Immediately scrub APPLY credentials after child process exits.
@@ -400,7 +462,7 @@ func (s *Supervisor) fail(err error) {
 func (s *Supervisor) snapshotStatus() StatusMsg {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	msg := StatusMsg{Reason: s.reason, Partial: s.partial,
+	msg := StatusMsg{Reason: s.reason, Partial: s.partial, HookIndex: s.hookIndex,
 		RunID:      s.RunID,
 		State:      s.state,
 		ApprovedBy: s.approvedBy,
@@ -463,7 +525,7 @@ func (s *Supervisor) streamLog(ctx context.Context, conn net.Conn, offset int64)
 			sentSummary = true
 		}
 
-		if st.State == StateAwaiting {
+		if st.State == StateAwaiting || st.State == StateVerifying {
 			st.LogOffset = pos
 			_ = WriteFrame(conn, FrameStatus, st)
 			return

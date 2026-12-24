@@ -19,7 +19,7 @@ import (
 	"github.com/shedrachokonofua/yuba/internal/ledger"
 )
 
-// RealExecutor executes real OpenTofu / NixOS / Ansible plans & applies inside `yuba-run@<id>.service`.
+// RealExecutor executes plans and applies inside `yuba-run@<id>.service`.
 type RealExecutor struct {
 	MirrorDir   string
 	Tracker     *engine.ProcessTracker
@@ -66,7 +66,7 @@ func (e *RealExecutor) RunPlan(ctx context.Context, req *SubmitMsg, out io.Write
 	if st.Run == "local" {
 		return nil, nil, nil, fmt.Errorf("stack %q is marked run: local; refusing remote execution", req.Stack)
 	}
-	if req.Mode != engine.ModePlan && engine.PreviewOnly(st.Engine) {
+	if req.Mode != engine.ModePlan && st.PreviewOnly() {
 		return nil, nil, nil, engine.ErrPreviewOnly
 	}
 	adp, err := engine.New(st.Engine)
@@ -93,6 +93,9 @@ func (e *RealExecutor) RunPlan(ctx context.Context, req *SubmitMsg, out io.Write
 
 	// Initialize S3 store & acquire fenced lease (with background heartbeat) for mutating runs.
 	if req.Mode != engine.ModePlan {
+		if !req.Receipts {
+			return nil, nil, nil, errors.New("client lacks apply receipts; upgrade the client before applying")
+		}
 		if req.Actor.Kind == "agent" {
 			return nil, nil, nil, fmt.Errorf("agents are restricted to plans")
 		}
@@ -180,7 +183,7 @@ func (e *RealExecutor) RunPlan(ctx context.Context, req *SubmitMsg, out io.Write
 	})
 	if e.session != nil && len(viols) == 0 {
 		e.session.Planned(art, sum)
-		if sum.IsNoOp() {
+		if e.session.SkipApply() {
 			var hash string
 			if hasher, ok := adp.(engine.OutputsHasher); ok {
 				hash, _ = hasher.HashOutputs(ctx, st, wd, credEnv)
@@ -198,7 +201,6 @@ func (e *RealExecutor) RunApply(ctx context.Context, req *SubmitMsg, art *engine
 	if e.session == nil {
 		return nil, fmt.Errorf("no active execution lease")
 	}
-	ctx = e.session.Guard.Context
 	credEnv, cleanup, err := creds.Materialize(e.workDir, applyCreds)
 	if err != nil {
 		return nil, err
@@ -211,14 +213,12 @@ func (e *RealExecutor) RunApply(ctx context.Context, req *SubmitMsg, art *engine
 	if err := e.session.Begin(req.Approver); err != nil {
 		return nil, err
 	}
-	res, applyErr := e.adapter.Apply(ctx, e.stack, art, engine.ApplyOptions{
+	return e.session.Apply(e.adapter, e.stack, art, engine.ApplyOptions{
 		WorkDir: e.workDir,
 		Env:     credEnv,
 		Tracker: e.Tracker,
 		Out:     out,
-	})
-
-	return res, e.session.Finish(res, applyErr, false)
+	}, req.ClientHook)
 }
 
 func (e *RealExecutor) LeaseDone() <-chan struct{} {

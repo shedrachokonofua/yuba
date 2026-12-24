@@ -139,7 +139,7 @@ func ServeSSHBridgeWithConfig(ctx context.Context, r io.Reader, w io.Writer, cfg
 		_ = WriteFrame(w, FrameError, ErrorMsg{Code: "proto_mismatch", Message: msg})
 		return errors.New(msg)
 	}
-	if err := WriteFrame(w, FrameHello, HelloMsg{Proto: wantProto, Role: "ssh-bridge", Version: runnerVer, Fenced: true}); err != nil {
+	if err := WriteFrame(w, FrameHello, HelloMsg{Proto: wantProto, Role: "ssh-bridge", Version: runnerVer, Fenced: true, Receipts: true}); err != nil {
 		return err
 	}
 
@@ -181,6 +181,17 @@ func ServeSSHBridgeWithConfig(ctx context.Context, r io.Reader, w io.Writer, cfg
 				app.Actor.KeyID = keyID
 			}
 			if err := cfg.proxySingleFrame(app.RunID, FrameApprove, app, w); err != nil {
+				_ = WriteFrame(w, FrameError, ErrorMsg{Code: "proxy_failed", Message: err.Error()})
+			}
+
+		case FrameVerify:
+			var v VerifyMsg
+			if err := json.Unmarshal(body, &v); err != nil {
+				_ = WriteFrame(w, FrameError, ErrorMsg{Code: "bad_verification", Message: err.Error()})
+				continue
+			}
+			v.KeyID = keyID
+			if err := cfg.proxySingleFrame(v.RunID, FrameVerify, v, w); err != nil {
 				_ = WriteFrame(w, FrameError, ErrorMsg{Code: "proxy_failed", Message: err.Error()})
 			}
 
