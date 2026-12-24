@@ -204,6 +204,7 @@ type StackConfig struct {
 	Flake         string            `yaml:"flake"`
 	BuildStore    string            `yaml:"build_store"`
 	Hosts         map[string]Host   `yaml:"hosts"`
+	Goose         GooseConfig       `yaml:"goose"`
 	DependsOn     []string          `yaml:"depends_on"`
 	Watch         []string          `yaml:"watch"`
 	Inputs        []InputRepo       `yaml:"inputs"`
@@ -427,6 +428,11 @@ func (c *Config) Validate() error {
 					return fmt.Errorf("stack %q host %q: %w", name, hn, err)
 				}
 			}
+		case "goose":
+			if err := st.bindGooseHost(c.Stacks); err != nil {
+				return fmt.Errorf("stack %q (goose): %w", name, err)
+			}
+			c.Stacks[name] = st
 		default:
 			return fmt.Errorf("stack %q: unsupported engine %q", name, st.Engine)
 		}

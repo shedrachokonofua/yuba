@@ -118,6 +118,8 @@ func New(engineName string) (Adapter, error) {
 		return &TofuAdapter{}, nil
 	case "nixos":
 		return &NixOSAdapter{}, nil
+	case "goose":
+		return &GooseAdapter{}, nil
 	default:
 		return nil, fmt.Errorf("unsupported engine %q", engineName)
 	}
