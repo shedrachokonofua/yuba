@@ -14,7 +14,7 @@ type GooseConfig struct {
 	Target Host   `yaml:"-" json:"-"`
 }
 
-var gooseHostName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]*$`)
+var gooseHostName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$`)
 
 func (st *StackConfig) bindGooseHost(stacks map[string]StackConfig) error {
 	if !filepath.IsLocal(st.Dir) || filepath.Clean(st.Dir) != st.Dir {
@@ -33,7 +33,10 @@ func (st *StackConfig) bindGooseHost(stacks map[string]StackConfig) error {
 		if target.Address != "" {
 			return fmt.Errorf("multiple NixOS dependencies own host %q", st.Goose.Host)
 		}
-		if err := h.ValidateSSH(); err != nil {
+		if st.ApplyEnabled && !s.ApplyEnabled {
+			return fmt.Errorf("NixOS dependency %q is preview-only", dep)
+		}
+		if err := h.ValidateNixOS(st.ApplyEnabled); err != nil {
 			return err
 		}
 		target = h

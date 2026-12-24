@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"reflect"
 	"regexp"
 	"strconv"
 	"strings"
@@ -32,6 +33,7 @@ func (*GooseAdapter) Version(context.Context, map[string]string) (string, error)
 type goosePlan struct {
 	Host      string
 	Target    config.Host
+	Running   string
 	Dir       string
 	Bundle    gooseBundle
 	Installed string
@@ -41,15 +43,41 @@ type goosePlan struct {
 
 var gooseObservation = regexp.MustCompile(`^v1 ([0-9]+\.[0-9]+\.[0-9]+) ([0-9a-f]{64}) (0|[1-9][0-9]{0,17})$`)
 
-func (p goosePlan) request(ctx context.Context, env map[string]string, phase string) error {
-	expected := p.Bundle.Last
-	if phase == "up" {
-		expected = p.Current
+// Each phase takes the same host lock as NixOS activation and checks the
+// selected boot entry. A test generation may expose the right SQL before its
+// activation is confirmed. Neither it nor a subsequent switch is acceptable.
+const gooseLaunch = `
+if [[ $1 == observe ]]; then
+    printf '%s\n' "$running"
+    if [[ -x ` + gooseHelper + ` ]]; then
+        exec ` + gooseHelper + ` observe
+    fi
+    echo missing
+    exit 0
+fi
+[[ $running == "$2" ]]
+exec ` + gooseHelper + ` "$1" <<< "$3 $4 $5 $6"
+`
+
+func (p goosePlan) call(ctx context.Context, env map[string]string, phase string) ([]byte, error) {
+	command := "bash -s -- " + phase
+	if phase != "observe" {
+		// Only validated store paths, versions and a SHA cross the remote
+		// shell boundary. The CLI and SQL live in the promoted generation.
+		expected := p.Bundle.Last
+		if phase == "up" {
+			expected = p.Current
+		}
+		if !storePath.MatchString(p.Running) || !gooseObservation.MatchString(fmt.Sprintf("v1 %s %s %d", p.Version, p.Bundle.Digest, expected)) {
+			return nil, errors.New("invalid Goose activation identity")
+		}
+		command += fmt.Sprintf(" '%s' %s %s %d %d", p.Running, p.Version, p.Bundle.Digest, expected, p.Bundle.Last)
 	}
-	// The helper checks both hashes and the version under the host lock.
-	// Only fixed commands go into the SSH command string.
-	input := fmt.Sprintf("%s %s %d %d\n", p.Version, p.Bundle.Digest, expected, p.Bundle.Last)
-	out, err := pinnedSSH(ctx, p.Target, append(os.Environ(), mergeEnv(env)...), gooseHelper+" "+phase, input)
+	return pinnedSSH(ctx, p.Target, append(os.Environ(), mergeEnv(env)...), command, nixosReady+gooseLaunch)
+}
+
+func (p goosePlan) request(ctx context.Context, env map[string]string, phase string) error {
+	out, err := p.call(ctx, env, phase)
 	if err != nil {
 		return fmt.Errorf("goose %s on %s: %w", phase, p.Host, err)
 	}
@@ -70,18 +98,22 @@ func (g *GooseAdapter) Plan(ctx context.Context, st config.StackConfig, opts Pla
 	p := goosePlan{Host: st.Goose.Host, Target: st.Goose.Target, Dir: st.Dir, Bundle: b}
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
-	const observe = "if test -x " + gooseHelper + "; then exec " + gooseHelper + " observe; else echo missing; fi"
-	out, err := pinnedSSH(ctx, p.Target, append(os.Environ(), mergeEnv(opts.Env)...), observe, "")
+	out, err := p.call(ctx, opts.Env, "observe")
 	if err != nil {
 		return nil, nil, fmt.Errorf("goose observation on %s: %w", p.Host, err)
 	}
-	if m := gooseObservation.FindStringSubmatch(strings.TrimSpace(string(out))); m != nil {
+	running, observed, ok := strings.Cut(string(out), "\n")
+	if !ok || !storePath.MatchString(running) {
+		return nil, nil, errors.New("goose needs an activated, bootable NixOS generation")
+	}
+	p.Running = running
+	if m := gooseObservation.FindStringSubmatch(strings.TrimSpace(observed)); m != nil {
 		p.Version, p.Installed = m[1], m[2]
 		p.Current, err = strconv.ParseInt(m[3], 10, 64)
 		if err != nil || p.Current > b.Last || (p.Current > 0 && p.Current < b.First) {
 			return nil, nil, errors.New("goose history is outside the reviewed migration range (no downgrade)")
 		}
-	} else if string(out) != "missing\n" {
+	} else if observed != "missing\n" {
 		return nil, nil, errors.New("invalid goose observation")
 	}
 
@@ -129,11 +161,14 @@ func (*GooseAdapter) Apply(ctx context.Context, st config.StackConfig, art *Plan
 	if !st.ApplyEnabled || opts.Record == nil {
 		return nil, errors.New("goose requires explicit apply_enabled and durable receipts")
 	}
+	if err := st.Goose.Target.ValidateNixOS(true); err != nil {
+		return nil, err
+	}
 	var p goosePlan
 	if art == nil || !art.FullRefresh || art.Targeted || fmt.Sprintf("%x", sha256.Sum256(art.Data)) != art.SHA256 ||
 		json.Unmarshal(art.Data, &p) != nil || p.Host != st.Goose.Host || p.Dir != st.Dir ||
-		p.Target.Address != st.Goose.Target.Address || p.Target.HostKey != st.Goose.Target.HostKey ||
-		p.Target.Port != st.Goose.Target.Port || p.Installed != p.Bundle.Digest || p.Current > p.Bundle.Last {
+		!reflect.DeepEqual(p.Target, st.Goose.Target) || !storePath.MatchString(p.Running) ||
+		p.Installed != p.Bundle.Digest || p.Current > p.Bundle.Last {
 		return nil, errors.New("invalid or stale goose plan")
 	}
 	bundle, err := readGooseBundle(opts.WorkDir, st.Dir)

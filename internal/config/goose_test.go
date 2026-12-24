@@ -27,6 +27,7 @@ stacks:
 	for _, tc := range []struct{ from, to string }{
 		{"", ""},
 		{"depends_on: [database]", "depends_on: []"},
+		{"engine: goose", "engine: goose\n    apply_enabled: true"},
 		{"depends_on: [database]", "depends_on: [database, database]"},
 		{"host: db", "host: other"},
 		{"host: db", "host: db, target: override"},
