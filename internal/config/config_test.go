@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -150,6 +151,7 @@ func TestStackMatchesNestedDirs(t *testing.T) {
 func TestNixOSHostsNeedAnAddressAndAHostKey(t *testing.T) {
 	key := "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA"
 	load := func(hosts string) error {
+		hosts = strings.ReplaceAll(hosts, "{ web: {", "{ web: { ssh_ca_fingerprint: SHA256:bVQ7IJVIvUh9J04HnVYehaQCLUzE5sxXYOQTgZiACZM,")
 		p := filepath.Join(t.TempDir(), "yuba.yml")
 		yml := "version: 1\nrepo_id: acme\nledger: { backend: s3, bucket: b }\nstacks:\n  hosts:\n    engine: nixos\n    flake: \".#nixosConfigurations\"\n    hosts: " + hosts + "\n"
 		if err := os.WriteFile(p, []byte(yml), 0o600); err != nil {
