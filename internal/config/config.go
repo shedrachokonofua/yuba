@@ -611,8 +611,11 @@ func (c *Config) StackMatchesAny(stackName string, files []string) bool {
 	return false
 }
 
+// ErrUnmatchedFiles refuses to guess which stacks a change affects.
+var ErrUnmatchedFiles = errors.New("cannot infer stacks, no stack watches these changed files")
+
 // DetectStacks infers stacks from cwd (if inside a stack dir) or changed repo-relative file paths.
-// If any changed file matches no stack's watch globs, all stacks are returned conservatively.
+// A changed file that no stack watches could affect any of them, so the caller must choose.
 func (c *Config) DetectStacks(cwd string, changedFiles []string) ([]string, error) {
 	if rel, err := filepath.Rel(c.RepoRoot, cwd); err == nil && rel != "." && !strings.HasPrefix(rel, "..") {
 		relSlash := filepath.ToSlash(rel)
@@ -643,8 +646,8 @@ func (c *Config) DetectStacks(cwd string, changedFiles []string) ([]string, erro
 		return nil, err
 	}
 	if len(result.Unmatched) != 0 {
-		// Preserve the conservative implicit default used by plan/apply.
-		return c.ResolveOrder(c.StackNames())
+		sort.Strings(result.Unmatched)
+		return nil, fmt.Errorf("%w:\n  %s\nName the stacks to run, or pass --changed", ErrUnmatchedFiles, strings.Join(result.Unmatched, "\n  "))
 	}
 	return result.Stacks, nil
 }

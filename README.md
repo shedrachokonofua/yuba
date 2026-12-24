@@ -138,7 +138,7 @@ Once local runs feel natural, add a `runners:` entry to [`yuba.yml`](#configurat
 
 ## CLI Reference
 
-Every operational verb takes an **optional positional `[stack]`**. Omit it and `yuba` infers the affected stack(s) from `cwd` and your git diff against the ledger; pass it explicitly whenever you want.
+Every operational verb takes an **optional positional `[stack]`**. Omit it and `yuba` infers the affected stack(s) from `cwd`, then from your git diff against mainline. If no stack watches one of the changed files, `plan`, `apply` and `reconcile` refuse and list those files: name the stacks, or pass `--changed` to select from the ledger. With no changed files they cover every stack.
 
 | Command | Purpose |
 |---|---|
@@ -641,7 +641,7 @@ A successful head update carries a pending copy of the redacted run record. The 
 
 A cancelled run closes itself only when the host was observed back on its previous system. Every other cancelled apply keeps its intent until `yuba ledger repair`, because Yuba cannot tell what a person would have to check: an OpenTofu process may have been killed before saving state, a database or router command may have landed without a reply, a degraded rollback has failed units, and a completed change never ran its `post_apply` hooks.
 
-New goose migrations wait while the checkout differs from the applied revision of their NixOS stack in a file that stack watches, even when only the goose stack is named. A goose plan without migrations still verifies the database. A NixOS stack without `watch` or `dir` has no files to compare, so declare them.
+New goose migrations wait while the checkout differs from the applied revision of their NixOS stack in a file that stack watches, even when only the goose stack is named. A goose plan without migrations still verifies the database. A NixOS stack without `watch` or `dir` has no files to compare, so declare them. The client that started the run makes this comparison. `yuba runs approve` does not repeat it, because the approving checkout may be at another revision and the runner does not report the one it planned. The runner still requires the verified host.
 
 Use `yuba runs history` for the last 20 mutating invocations and `yuba runs history <invocation-id>` for one. Invocation IDs match telemetry trace IDs. Summaries live under `_invocations/runs/` and record the client's final observation. A disconnect can leave a remote result unknown. Check `yuba runs show <run-id>` and `yuba runs list <stack>` for the authoritative result. A client that exits abruptly may leave no final summary.
 

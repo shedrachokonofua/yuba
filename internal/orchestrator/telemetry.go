@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/shedrachokonofua/yuba/internal/config"
 	"github.com/shedrachokonofua/yuba/internal/engine"
 	"github.com/shedrachokonofua/yuba/internal/execution"
 	"github.com/shedrachokonofua/yuba/internal/ledger"
@@ -263,6 +264,9 @@ func failureReason(err error) string {
 	}
 	if errors.Is(err, ErrUpstreamDeferred) {
 		return "upstream_deferred"
+	}
+	if errors.Is(err, config.ErrUnmatchedFiles) {
+		return "unmatched_files"
 	}
 	return execution.Reason(err)
 }

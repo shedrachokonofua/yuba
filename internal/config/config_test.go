@@ -1,6 +1,7 @@
 package config
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -75,13 +76,19 @@ stacks:
 	if err != nil || !reflect.DeepEqual(got, []string{"apps"}) {
 		t.Fatalf("DetectStacks(apps) = %v, %v", got, err)
 	}
-	// DetectStacks on unmatched file -> all stacks in DAG order
-	got, err = cfg.DetectStacks(tmp, []string{"README.md"})
-	if err != nil || !reflect.DeepEqual(got, []string{"core", "apps"}) {
+	// Any unmatched file refuses, even beside a matched one, and lists only the unmatched.
+	got, err = cfg.DetectStacks(tmp, []string{"notes.txt", "tofu/apps/main.tf", "README.md"})
+	if !errors.Is(err, ErrUnmatchedFiles) || got != nil || !strings.Contains(err.Error(), "\n  README.md\n  notes.txt\n") ||
+		strings.Contains(err.Error(), "main.tf") || !strings.Contains(err.Error(), "--changed") {
 		t.Fatalf("DetectStacks(unmatched) = %v, %v", got, err)
 	}
+	// Without changes, a bare command still covers every stack in DAG order.
+	got, err = cfg.DetectStacks(tmp, nil)
+	if err != nil || !reflect.DeepEqual(got, []string{"core", "apps"}) {
+		t.Fatalf("DetectStacks(clean) = %v, %v", got, err)
+	}
 	// DetectStacks from cwd inside stack dir
-	got, err = cfg.DetectStacks(filepath.Join(tmp, "tofu", "core"), []string{"tofu/apps/main.tf"})
+	got, err = cfg.DetectStacks(filepath.Join(tmp, "tofu", "core"), []string{"README.md"})
 	if err != nil || !reflect.DeepEqual(got, []string{"core"}) {
 		t.Fatalf("DetectStacks(cwd) = %v, %v", got, err)
 	}
