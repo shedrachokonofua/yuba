@@ -1,0 +1,9 @@
+#!/usr/bin/env python3
+"""Only contact the disposable guest's local service forward."""
+import socket
+import sys
+
+with socket.create_connection(("127.0.0.1", 25480), timeout=4) as conn:
+    actual = conn.makefile().readline(8).strip()
+print("external_service=" + actual)
+sys.exit(0 if actual == sys.argv[1] else 1)

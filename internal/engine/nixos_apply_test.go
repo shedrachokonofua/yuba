@@ -121,3 +121,41 @@ func TestNixOSPrivatePlanRequired(t *testing.T) {
 		t.Fatal("accepted plan with wrong hash")
 	}
 }
+
+func TestNixOSOutputsRequireFullVerifiedRun(t *testing.T) {
+	st, p := newNixOSApply(t)
+	h := st.Hosts["web"]
+	h.Probe = []string{"true"}
+	st.Hosts["web"] = h
+	p = hostIdentity("web", st)
+	p.Status = HostUnchanged
+	p.Candidate = sp('a', "system")
+	p.Running, p.Profile, p.Boot = p.Candidate, p.Candidate, p.Candidate
+	want := NixOSOutputsSHA256(map[string]string{"web": p.Candidate})
+	if want == "" || want == NixOSOutputsSHA256(map[string]string{"other": p.Candidate}) || want == NixOSOutputsSHA256(map[string]string{"web": sp('b', "system")}) {
+		t.Fatal("digest lost host or generation")
+	}
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "ssh"), []byte("#!/bin/sh\ncat >/dev/null\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	opts := ApplyOptions{Record: func(_, _, _ string) error { return nil }}
+	a := &NixOSAdapter{}
+	art := reviewedNixOS(t, p)
+	result, err := a.Apply(context.Background(), st, art, opts)
+	if err != nil || result.OutputsSHA256 != want {
+		t.Fatalf("full verification %v %+v", err, result)
+	}
+	art.Targeted = true
+	result, err = a.Apply(context.Background(), st, art, opts)
+	if err != nil || result.OutputsSHA256 != "" {
+		t.Fatalf("targeted verification %v %+v", err, result)
+	}
+	art.Targeted = false
+	opts.Record = func(_, _, _ string) error { return context.Canceled }
+	result, err = a.Apply(context.Background(), st, art, opts)
+	if err == nil || result.OutputsSHA256 != "" {
+		t.Fatalf("failed verification %v %+v", err, result)
+	}
+}
