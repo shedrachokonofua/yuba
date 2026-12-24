@@ -16,7 +16,7 @@
           pname = "yuba";
           version = "0.2.4";
           src = self;
-          vendorHash = "sha256-gBUKvrgIjeaQevJZzYihcsMQn4t3fZsd4eYrLhdI01Q=";
+          vendorHash = "sha256-6XLSsJiPfgUoUKHwwoGY/0OqoB7It+zcoEZeQnUYwUU=";
           env.CGO_ENABLED = "0";
           subPackages = [ "cmd/yuba" ];
           ldflags = [

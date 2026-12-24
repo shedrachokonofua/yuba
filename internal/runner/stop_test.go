@@ -94,7 +94,27 @@ func TestCancelStopsOnlyARecoverableApply(t *testing.T) {
 			t.Fatal(err)
 		}
 		<-e.applying
-		client, server := net.Pipe()
+		// Use a real Unix socket because verifyPeerCred rejects net.Pipe on Linux.
+		dir, err := os.MkdirTemp("", "y")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer os.RemoveAll(dir)
+		ln, err := net.Listen("unix", filepath.Join(dir, "s"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		client, err := net.Dial("unix", ln.Addr().String())
+		if err != nil {
+			ln.Close()
+			t.Fatal(err)
+		}
+		defer client.Close()
+		server, err := ln.Accept()
+		ln.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
 		go s.handleConn(ctx, server)
 		if err := WriteFrame(client, FrameCancel, CancelMsg{RunID: "r", Mode: "graceful"}); err != nil {
 			t.Fatal(err)
