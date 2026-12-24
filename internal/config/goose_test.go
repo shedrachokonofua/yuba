@@ -31,6 +31,8 @@ stacks:
 		{"depends_on: [database]", "depends_on: [database, database]"},
 		{"host: db", "host: other"},
 		{"host: db", "host: db, target: override"},
+		{"host: db", "host: db, activation_stack: override"},
+		{"host: db", "host: db, verified_host_sha256: override"},
 		{"host: db", "host: db, dsn: forbidden"},
 		{"dir: clickhouse", "dir: ../clickhouse"},
 		{"dir: clickhouse", "dir: /clickhouse"},
@@ -53,8 +55,19 @@ stacks:
 		}
 		st := c.Stacks["migrations"]
 		h := st.Goose.Target
-		if st.ApplyEnabled || h.Address != "root@db" || h.HostKey != "ssh-ed25519 AAAA" || h.Port != 1222 {
+		if st.ApplyEnabled || st.Goose.ActivationStack != "database" || st.Goose.VerifiedHostSHA256 != "" ||
+			h.Address != "root@db" || h.HostKey != "ssh-ed25519 AAAA" || h.Port != 1222 {
 			t.Fatalf("incorrect goose host or activation default: %+v", st)
 		}
+	}
+}
+
+func TestGooseRejectsAggregateActivationAtApply(t *testing.T) {
+	st := StackConfig{ApplyEnabled: true, Dir: "clickhouse", DependsOn: []string{"database"}, Goose: GooseConfig{Host: "db"}}
+	parents := map[string]StackConfig{
+		"database": {Engine: "nixos", ApplyEnabled: true, Hosts: map[string]Host{"db": {}, "other": {}}},
+	}
+	if err := st.bindGooseHost(parents); err == nil || !strings.Contains(err.Error(), "single-host") {
+		t.Fatalf("unverifiable activation accepted: %v", err)
 	}
 }

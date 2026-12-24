@@ -31,14 +31,15 @@ func (*GooseAdapter) Version(context.Context, map[string]string) (string, error)
 }
 
 type goosePlan struct {
-	Host      string
-	Target    config.Host
-	Running   string
-	Dir       string
-	Bundle    gooseBundle
-	Installed string
-	Version   string
-	Current   int64
+	Host            string
+	ActivationStack string
+	Target          config.Host
+	Running         string
+	Dir             string
+	Bundle          gooseBundle
+	Installed       string
+	Version         string
+	Current         int64
 }
 
 var gooseObservation = regexp.MustCompile(`^v1 ([0-9]+\.[0-9]+\.[0-9]+) ([0-9a-f]{64}) (0|[1-9][0-9]{0,17})$`)
@@ -95,7 +96,7 @@ func (g *GooseAdapter) Plan(ctx context.Context, st config.StackConfig, opts Pla
 	if err != nil {
 		return nil, nil, err
 	}
-	p := goosePlan{Host: st.Goose.Host, Target: st.Goose.Target, Dir: st.Dir, Bundle: b}
+	p := goosePlan{Host: st.Goose.Host, ActivationStack: st.Goose.ActivationStack, Target: st.Goose.Target, Dir: st.Dir, Bundle: b}
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 	out, err := p.call(ctx, opts.Env, "observe")
@@ -167,9 +168,16 @@ func (*GooseAdapter) Apply(ctx context.Context, st config.StackConfig, art *Plan
 	var p goosePlan
 	if art == nil || !art.FullRefresh || art.Targeted || fmt.Sprintf("%x", sha256.Sum256(art.Data)) != art.SHA256 ||
 		json.Unmarshal(art.Data, &p) != nil || p.Host != st.Goose.Host || p.Dir != st.Dir ||
+		p.ActivationStack == "" || p.ActivationStack != st.Goose.ActivationStack ||
 		!reflect.DeepEqual(p.Target, st.Goose.Target) || !storePath.MatchString(p.Running) ||
 		p.Installed != p.Bundle.Digest || p.Current > p.Bundle.Last {
 		return nil, errors.New("invalid or stale goose plan")
+	}
+	// A matching package does not prove the activated host passed its probes.
+	// The pinned dependency must cover this exact name and boot generation.
+	want := NixOSOutputsSHA256(map[string]string{p.Host: p.Running})
+	if want == "" || st.Goose.VerifiedHostSHA256 != want {
+		return nil, fmt.Errorf("goose requires verified NixOS generation from %q", p.ActivationStack)
 	}
 	bundle, err := readGooseBundle(opts.WorkDir, st.Dir)
 	if err != nil || bundle != p.Bundle {

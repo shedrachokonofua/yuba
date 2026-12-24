@@ -82,7 +82,10 @@ echo "ok $target"
 	t.Setenv("OBSERVED", "v1 3.30.0 "+b.Digest+" 0")
 	activation, _ := newNixOSApply(t)
 	return dir, config.StackConfig{Engine: "goose", Dir: "clickhouse", ApplyEnabled: true,
-		Goose: config.GooseConfig{Host: "db", Target: activation.Hosts["web"]}}
+		Goose: config.GooseConfig{
+			Host: "db", Target: activation.Hosts["web"], ActivationStack: "database",
+			VerifiedHostSHA256: NixOSOutputsSHA256(map[string]string{"db": os.Getenv("TEST_RUNNING")}),
+		}}
 }
 
 func gooseCalls(t *testing.T) string {
@@ -207,6 +210,33 @@ func TestGooseNoUnboundMutation(t *testing.T) {
 				t.Fatalf("unguarded apply: %v %s", err, gooseCalls(t))
 			}
 		})
+	}
+}
+
+func TestGooseRequiresVerifiedHostForMigrationAndNoop(t *testing.T) {
+	for _, version := range []string{"0", "48"} {
+		dir, st := gooseFixture(t)
+		t.Setenv("OBSERVED", "v1 3.30.0 "+os.Getenv("BUNDLE")+" "+version)
+		g := &GooseAdapter{}
+		art, _, err := g.Plan(t.Context(), st, PlanOptions{WorkDir: dir, Mode: ModePatch})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, tc := range []struct{ source, digest string }{
+			{"database", ""},
+			{"database", NixOSOutputsSHA256(map[string]string{"db": "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-nixos-other"})},
+			{"database", NixOSOutputsSHA256(map[string]string{"other": os.Getenv("TEST_RUNNING")})},
+			{"other", st.Goose.VerifiedHostSHA256},
+		} {
+			st.Goose.ActivationStack, st.Goose.VerifiedHostSHA256 = tc.source, tc.digest
+			_, err := g.Apply(t.Context(), st, art, ApplyOptions{WorkDir: dir, Record: func(string, string, string) error {
+				t.Fatal("unexpected execution receipt")
+				return nil
+			}})
+			if err == nil || gooseCalls(t) != "observe" {
+				t.Fatalf("unverified generation reached helper for version %s: %v %q", version, err, gooseCalls(t))
+			}
+		}
 	}
 }
 
