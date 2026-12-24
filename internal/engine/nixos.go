@@ -37,19 +37,23 @@ const (
 
 // HostPlan compares one built system with what its host runs and boots.
 type HostPlan struct {
-	Name      string       `json:"name"`
-	Attr      string       `json:"attr"`
-	Address   string       `json:"address"`
-	HostKey   string       `json:"host_key"`
-	Candidate string       `json:"candidate"`
-	Running   string       `json:"running,omitempty"` // /run/current-system
-	Profile   string       `json:"profile,omitempty"` // the system profile, used at next boot
-	Status    HostStatus   `json:"status"`
-	Reason    string       `json:"reason,omitempty"`
-	Diff      *ClosureDiff `json:"diff,omitempty"`
+	Name             string       `json:"name"`
+	Attr             string       `json:"attr"`
+	Address          string       `json:"address"`
+	HostKey          string       `json:"host_key"`
+	Port             uint16       `json:"port,omitempty"`
+	SSHCAFingerprint string       `json:"ssh_ca_fingerprint,omitempty"`
+	PolicySHA256     string       `json:"policy_sha256"` // Bind the probe and source without publishing command arguments.
+	Candidate        string       `json:"candidate"`
+	Running          string       `json:"running,omitempty"` // /run/current-system
+	Profile          string       `json:"profile,omitempty"` // system profile
+	Boot             string       `json:"boot,omitempty"`    // configured next init
+	Status           HostStatus   `json:"status"`
+	Reason           string       `json:"reason,omitempty"`
+	Diff             *ClosureDiff `json:"diff,omitempty"`
 }
 
-type NixOSAdapter struct{}
+type NixOSAdapter struct{ rollbackWindow time.Duration }
 
 func (n *NixOSAdapter) Name() string { return "nixos" }
 
@@ -74,17 +78,20 @@ func (n *NixOSAdapter) Plan(ctx context.Context, st config.StackConfig, opts Pla
 	}
 	ver, _ := n.Version(ctx, opts.Env)
 	env := append(os.Environ(), mergeEnv(opts.Env)...)
-	sum := &PlanSummary{PreviewOnly: true}
+	sum := &PlanSummary{PreviewOnly: !st.ApplyEnabled}
 
 	for _, name := range names {
 		h := st.Hosts[name]
-		plan := HostPlan{Name: name, Attr: h.Attr, Address: h.Address, HostKey: h.HostKey}
-		if plan.Attr == "" {
-			plan.Attr = name
+		if err := h.ValidateNixOS(st.ApplyEnabled); err != nil {
+			return nil, nil, fmt.Errorf("host %q: %w", name, err)
 		}
+		plan := hostIdentity(name, st)
 		var closure []string
 		if plan.Candidate, closure, err = buildSystem(ctx, st, plan.Attr, opts.WorkDir, env); err != nil {
 			return nil, nil, err
+		}
+		if err := verifyNixOSTrust(ctx, st, plan, opts.WorkDir, env); err != nil {
+			return nil, nil, fmt.Errorf("host %q: %w", name, err)
 		}
 		change := ledger.RedactedChange{Address: "nixos." + name, Type: "nixos_system"}
 		live, err := readHost(ctx, h, env)
@@ -96,10 +103,13 @@ func (n *NixOSAdapter) Plan(ctx context.Context, st config.StackConfig, opts Pla
 			change.Actions = []string{"unknown"}
 			sum.Unknown++
 		} else {
-			plan.Running, plan.Profile = live.running, live.profile
+			plan.Running, plan.Profile, plan.Boot = live.running, live.profile, live.boot
 			if plan.Running != plan.Candidate {
 				change.Attributes = append(change.Attributes, "running system")
 				plan.Diff = DiffClosures(live.closure, closure)
+			}
+			if plan.Boot != plan.Profile {
+				change.Attributes = append(change.Attributes, "loader selection")
 			}
 			if plan.Profile != plan.Candidate {
 				change.Attributes = append(change.Attributes, "boot default")
@@ -121,12 +131,22 @@ func (n *NixOSAdapter) Plan(ctx context.Context, st config.StackConfig, opts Pla
 	if err != nil {
 		return nil, nil, err
 	}
-	return &PlanArtifact{SHA256: sum.PlanSHA256, EngineVersion: ver, Targeted: len(opts.Targets) > 0}, sum, nil
+	data, err := json.Marshal(sum.Hosts)
+	if err != nil {
+		return nil, nil, err
+	}
+	return &PlanArtifact{Data: data, SHA256: sum.PlanSHA256, EngineVersion: ver, Targeted: len(opts.Targets) > 0}, sum, nil
 }
 
-// Apply always refuses. See ErrPreviewOnly.
-func (n *NixOSAdapter) Apply(context.Context, config.StackConfig, *PlanArtifact, ApplyOptions) (*ApplyResult, error) {
-	return &ApplyResult{Err: ErrPreviewOnly}, ErrPreviewOnly
+func hostIdentity(name string, st config.StackConfig) HostPlan {
+	h := st.Hosts[name]
+	attr := h.Attr
+	if attr == "" {
+		attr = name
+	}
+	raw, _ := json.Marshal([]any{st.ApplyEnabled, st.Flake, st.BuildStore, h.Probe})
+	digest := sha256.Sum256(raw)
+	return HostPlan{Name: name, Attr: attr, Address: h.Address, HostKey: h.HostKey, Port: h.Port, SSHCAFingerprint: h.SSHCAFingerprint, PolicySHA256: hex.EncodeToString(digest[:])}
 }
 
 // bindHosts hashes who each host is, both of its baselines and its candidate.
@@ -147,11 +167,16 @@ func bindHosts(hosts []HostPlan) (string, error) {
 
 func selectHosts(hosts map[string]config.Host, targets []string) ([]string, error) {
 	var names []string
+	selected := make(map[string]bool)
 	for _, t := range targets {
 		name := strings.TrimPrefix(t, "nixos.")
 		if _, ok := hosts[name]; !ok {
 			return nil, fmt.Errorf("unknown nixos host %q", t)
 		}
+		if selected[name] {
+			return nil, fmt.Errorf("duplicate nixos host %q", t)
+		}
+		selected[name] = true
 		names = append(names, name)
 	}
 	if len(targets) == 0 {
@@ -196,10 +221,10 @@ func buildSystem(ctx context.Context, st config.StackConfig, attr, dir string, e
 	nix := func(args ...string) ([]string, error) {
 		cmd := exec.CommandContext(ctx, "nix", append([]string{"--extra-experimental-features", "nix-command flakes"}, args...)...)
 		cmd.Dir, cmd.Env = dir, env
-		var stdout, stderr bytes.Buffer
-		cmd.Stdout, cmd.Stderr = &stdout, &stderr
+		var stdout bytes.Buffer
+		cmd.Stdout = &stdout
 		if err := cmd.Run(); err != nil {
-			return nil, fmt.Errorf("nix %s %s: %w: %s", args[0], attr, err, strings.TrimSpace(stderr.String()))
+			return nil, fmt.Errorf("nix %s %s: %w", args[0], attr, err)
 		}
 		return strings.Fields(stdout.String()), nil
 	}
@@ -228,16 +253,18 @@ func buildSystem(ctx context.Context, st config.StackConfig, attr, dir string, e
 }
 
 type liveHost struct {
-	running, profile string
-	closure          []string
+	running, profile, boot string
+	closure                []string
 }
 
 // readScript runs on the host. Everything in it only reads.
-const readScript = `set -eu
+var readScript = nixosBoot + `
+set -eu
 running=$(readlink -f /run/current-system)
 profile=$(readlink -f /nix/var/nix/profiles/system)
 echo "$running"
 echo "$profile"
+boot_target
 nix-store --query --requisites "$running"
 `
 
@@ -245,15 +272,15 @@ nix-store --query --requisites "$running"
 func readHost(ctx context.Context, h config.Host, env []string) (*liveHost, error) {
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
-	stdout, err := pinnedSSH(ctx, h, env, "sh -s", readScript)
+	stdout, err := pinnedSSH(ctx, h, env, "bash -s", readScript)
 	if err != nil {
 		return nil, fmt.Errorf("read host: %w", err)
 	}
 	lines := strings.Fields(string(stdout))
-	if len(lines) < 3 || !storePath.MatchString(lines[0]) || !storePath.MatchString(lines[1]) {
+	if len(lines) < 4 || !storePath.MatchString(lines[0]) || !storePath.MatchString(lines[1]) || !storePath.MatchString(lines[2]) {
 		return nil, errors.New("read host: it did not report a NixOS system")
 	}
-	live := &liveHost{running: lines[0], profile: lines[1], closure: lines[2:]}
+	live := &liveHost{running: lines[0], profile: lines[1], boot: lines[2], closure: lines[3:]}
 	if err := checkClosure(live.running, live.closure); err != nil {
 		return nil, fmt.Errorf("read host: %w", err)
 	}

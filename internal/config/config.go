@@ -173,11 +173,12 @@ type GateConfig struct {
 // Host is one NixOS machine: which system it should run, where it is, and the
 // ssh host key that proves the machine at that address is this one.
 type Host struct {
-	Probe   []string `yaml:"probe"`   // External probe argv, invoked from the runner.
-	Attr    string   `yaml:"attr"`    // flake attribute; defaults to the host's name
-	Address string   `yaml:"address"` // ssh destination, e.g. root@10.0.0.5
-	HostKey string   `yaml:"host_key"`
-	Port    uint16   `yaml:"port"` // Defaults to the OpenSSH port (22).
+	SSHCAFingerprint string   `yaml:"ssh_ca_fingerprint"` // OpenSSH SHA256 fingerprint of the reviewed user CA.
+	Probe            []string `yaml:"probe"`              // External probe argv, invoked from the runner.
+	Attr             string   `yaml:"attr"`               // flake attribute; defaults to the host's name
+	Address          string   `yaml:"address"`            // ssh destination, e.g. root@10.0.0.5
+	HostKey          string   `yaml:"host_key"`
+	Port             uint16   `yaml:"port"` // Defaults to the OpenSSH port (22).
 }
 
 var hostKeyRe = regexp.MustCompile(`^[a-z0-9@.-]+ [A-Za-z0-9+/]+=*$`)
@@ -422,7 +423,7 @@ func (c *Config) Validate() error {
 				return fmt.Errorf("stack %q (nixos): at least one host is required", name)
 			}
 			for hn, h := range st.Hosts {
-				if err := h.ValidateSSH(); err != nil {
+				if err := h.ValidateNixOS(st.ApplyEnabled); err != nil {
 					return fmt.Errorf("stack %q host %q: %w", name, hn, err)
 				}
 			}

@@ -28,7 +28,7 @@ cat
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, s := range []string{"-F /dev/null", "-p 2345", "ControlMaster=no", "ControlPath=none", "ForwardAgent=no", "StrictHostKeyChecking=yes", "VerifyHostKeyDNS=no", "GlobalKnownHostsFile=/dev/null", "-- " + h.Address + " sh -s", "yuba-host " + h.HostKey + "\nprivate stdin"} {
+	for _, s := range []string{"-F /dev/null", "Port=2345", "ControlMaster=no", "ControlPath=none", "ForwardAgent=no", "StrictHostKeyChecking=yes", "VerifyHostKeyDNS=no", "GlobalKnownHostsFile=/dev/null", "-- " + h.Address + " sh -s", "yuba-host " + h.HostKey + "\nprivate stdin"} {
 		if !strings.Contains(string(out), s) {
 			t.Errorf("missing %s in %s", s, out)
 		}

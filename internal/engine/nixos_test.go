@@ -29,6 +29,7 @@ func fakeHost(t *testing.T, candidate string, closure []string, running, profile
 	}
 	write("nix", `echo "$*" >> "`+bin+`/nix.log"
 case "$*" in
+*" eval "*) echo '{"system":"`+candidate+`","enabled":true,"setting":"/etc/ssh/ca_user_key.pub","key":"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIN5OHuSOhGLpru8VHcl5OP58vdYRAbnzwF7eQdhRQgXB"}' ;;
 *path-info*) cat <<'X'
 `+strings.Join(closure, "\n")+`
 X
@@ -44,7 +45,7 @@ esac
 echo "$*" > "`+bin+`/ssh.args"
 for a in "$@"; do case "$a" in UserKnownHostsFile=*) cat "${a#*=}" > "`+bin+`/ssh.known" ;; esac; done
 cat <<'X'
-`+strings.Join(append([]string{running, profile}, live...), "\n")+`
+`+strings.Join(append([]string{running, profile, profile}, live...), "\n")+`
 X
 `)
 	}
@@ -53,7 +54,7 @@ X
 }
 
 var oneHost = config.StackConfig{Engine: "nixos", Flake: "github:acme/infra#nixosConfigurations", Hosts: map[string]config.Host{
-	"web": {Attr: "web-01", Address: "root@10.0.0.5", HostKey: "ssh-ed25519 AAAAkey"},
+	"web": {Attr: "web-01", Address: "root@10.0.0.5", HostKey: "ssh-ed25519 AAAAkey", SSHCAFingerprint: "SHA256:bVQ7IJVIvUh9J04HnVYehaQCLUzE5sxXYOQTgZiACZM"},
 }}
 
 func planOne(t *testing.T, st config.StackConfig, dir string) *PlanSummary {
