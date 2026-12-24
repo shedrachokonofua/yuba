@@ -235,6 +235,9 @@ func (v *VyOSAdapter) Apply(ctx context.Context, st config.StackConfig, art *Pla
 	if err := step("readback", false, func() error { return tx.Step("readback") }); err != nil {
 		return res, err
 	}
+	// Both running and saved state matched this complete tree under the
+	// router lock. Publish it only after the readback receipt is durable.
+	res.OutputsSHA256 = cmp.Candidate
 	res.FailedAddrs = nil
 	return res, nil
 }

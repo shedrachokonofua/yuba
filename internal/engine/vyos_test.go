@@ -145,7 +145,7 @@ func TestVyOSCommitRequiresFreshSSHAndProbeReceipts(t *testing.T) {
 			}
 			f.steps, f.fail = nil, tc.fail
 			var events []string
-			_, err = v.Apply(t.Context(), st, art, ApplyOptions{Record: func(target, phase, outcome string) error {
+			result, err := v.Apply(t.Context(), st, art, ApplyOptions{Record: func(target, phase, outcome string) error {
 				if target != vyosTarget {
 					t.Fatalf("bad target: %s", target)
 				}
@@ -160,6 +160,9 @@ func TestVyOSCommitRequiresFreshSSHAndProbeReceipts(t *testing.T) {
 			}})
 			if (err == nil) != (tc.fail == "") || strings.Join(f.steps, " ") != tc.want {
 				t.Fatalf("steps %v err %v", f.steps, err)
+			}
+			if (err == nil && result.OutputsSHA256 != f.compare.Candidate) || (err != nil && result.OutputsSHA256 != "") {
+				t.Fatal("published an unverified configuration digest")
 			}
 			if tc.fail == "" {
 				if _, err := os.Stat(marker); err != nil {

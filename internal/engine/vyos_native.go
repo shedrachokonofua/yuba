@@ -137,20 +137,25 @@ def workloads(tree):
     root = ["container", "name"]
     if not tree.exists(root):
         return {}
-    return {name: tree.return_value(root + [name, "image"]) for name in tree.list_nodes(root)
-            if not tree.exists(root + [name, "disable"])}
+    result = {}
+    for name in tree.list_nodes(root):
+        path = root + [name]
+        if not tree.exists(path + ["disable"]):
+            result[name] = (tree.return_value(path + ["image"]), tree.exists(path + ["health-check", "command"]))
+    return result
 
 def verify_containers(containers):
     deadline = time.monotonic() + 45
-    for name, image in containers.items():
+    for name, (image, health_required) in containers.items():
         expected = run("sudo", "-n", "podman", "image", "inspect", "--format", "{{.Id}}", "--", image)
         while True:
             try:
                 info = json.loads(run("sudo", "-n", "podman", "container", "inspect", "--", name))[0]
                 state = info["State"]
                 health = state.get("Health") or state.get("Healthcheck") or {}
+                status = health.get("Status", "")
                 if (state["Running"] and info["Image"] == expected and
-                    health.get("Status", "") in ("", "healthy")):
+                    (status == "healthy" or (not health_required and not status))):
                     break
             except subprocess.CalledProcessError:
                 pass
@@ -191,7 +196,7 @@ def transaction():
         return
     if diff:
         check(step == "commit" and before == active() == saved() and not timer(), "stale")
-        for image in containers.values():
+        for image, _ in containers.values():
             check(image and subprocess.call(["sudo", "-n", "podman", "image", "exists", "--", image],
                   stdin=subprocess.DEVNULL, timeout=15) == 0, "image_missing")
         ssh = any(d.split()[1:3] in (["service", "ssh"], ["system", "login"]) for d in diff)
