@@ -99,6 +99,14 @@ func (n *NixOSAdapter) Apply(ctx context.Context, st config.StackConfig, art *Pl
 			res.AppliedAddrs = append(res.AppliedAddrs, target)
 		}
 	}
+	// A subset or failed run cannot vouch for the whole dependency.
+	if !art.Targeted {
+		verified := make(map[string]string, len(plans))
+		for _, p := range plans {
+			verified[p.Name] = p.Candidate
+		}
+		res.OutputsSHA256 = NixOSOutputsSHA256(verified)
+	}
 	return res, nil
 }
 

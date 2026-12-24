@@ -36,11 +36,16 @@ func gooseFixture(t *testing.T) (string, config.StackConfig) {
 	const script = `#!/bin/sh
 set -eu
 for command do :; done
-case "$command" in
-  "if test -x "*) echo observe >> "$TEST_LOG"; echo "$OBSERVED"; exit 0 ;;
-  "/run/current-system/sw/bin/yuba-clickhouse-goose "*) phase=${command##* } ;;
-  *) exit 3 ;;
-esac
+case "$command" in "bash -s -- "*) ;; *) exit 3 ;; esac
+[ "$(cat)" = "$TEST_REMOTE_SCRIPT" ] || exit 4
+printf '%s\n' 'set -eu' 'running=$TEST_RUNNING' "$TEST_BODY" | sh -c "$command"
+`
+	const helper = `#!/bin/sh
+set -eu
+phase=$1
+if [ "$phase" = observe ]; then
+  echo observe >> "$TEST_LOG"; echo "$OBSERVED"; exit 0
+fi
 read -r cli digest current target
 echo "$phase $current $target" >> "$TEST_LOG"
 [ "$cli" = 3.30.0 ] && [ "$digest" = "$BUNDLE" ] || exit 4
@@ -55,6 +60,16 @@ echo "ok $target"
 	if err := os.WriteFile(filepath.Join(dir, "ssh"), []byte(script), 0700); err != nil {
 		t.Fatal(err)
 	}
+	// Exercise the actual command after the separately tested Nix readiness
+	// prelude, replacing only the installed executable and its system path.
+	path := filepath.Join(dir, "goose-helper")
+	t.Setenv("TEST_REMOTE_SCRIPT", strings.TrimRight(nixosReady+gooseLaunch, "\n"))
+	t.Setenv("TEST_BODY", strings.ReplaceAll(gooseLaunch, gooseHelper, `"$TEST_HELPER"`))
+	t.Setenv("TEST_HELPER", path)
+	if err := os.WriteFile(path, []byte(helper), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TEST_RUNNING", "/nix/store/0123456789abcdef0123456789abcdef-nixos-db")
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv("TEST_LOG", filepath.Join(dir, "calls"))
 	t.Setenv("FAIL_PHASE", "")
@@ -65,8 +80,12 @@ echo "ok $target"
 	}
 	t.Setenv("BUNDLE", b.Digest)
 	t.Setenv("OBSERVED", "v1 3.30.0 "+b.Digest+" 0")
+	activation, _ := newNixOSApply(t)
 	return dir, config.StackConfig{Engine: "goose", Dir: "clickhouse", ApplyEnabled: true,
-		Goose: config.GooseConfig{Host: "db", Target: config.Host{Address: "root@db.example", HostKey: "ssh-ed25519 AAAA"}}}
+		Goose: config.GooseConfig{
+			Host: "db", Target: activation.Hosts["web"], ActivationStack: "database",
+			VerifiedHostSHA256: NixOSOutputsSHA256(map[string]string{"db": os.Getenv("TEST_RUNNING")}),
+		}}
 }
 
 func gooseCalls(t *testing.T) string {
@@ -106,7 +125,7 @@ func TestGooseOrderedReceipts(t *testing.T) {
 				t.Fatal(err)
 			}
 			b, _ := json.Marshal([]any{art, sum})
-			if sum.Add != 2 || sum.PlanSHA256 != art.SHA256 || strings.Contains(string(b), "private fixture") || strings.Contains(string(b), "root@db") {
+			if sum.Add != 2 || sum.PlanSHA256 != art.SHA256 || strings.Contains(string(b), "private") || strings.Contains(string(b), "root@") {
 				t.Fatalf("incorrect summary %s", b)
 			}
 			var got []string
@@ -151,7 +170,7 @@ func TestGooseNoopStillRequiresHealthyReadback(t *testing.T) {
 }
 
 func TestGooseNoUnboundMutation(t *testing.T) {
-	for _, kind := range []string{"off", "nil recorder", "wrong target", "edited SQL", "edited sample", "tampered plan", "nil plan", "stale host key", "stale port"} {
+	for _, kind := range []string{"off", "nil recorder", "wrong target", "edited SQL", "edited sample", "tampered plan", "nil plan", "stale host key", "stale port", "changed CA", "changed probe"} {
 		t.Run(kind, func(t *testing.T) {
 			dir, st := gooseFixture(t)
 			g := &GooseAdapter{}
@@ -179,6 +198,10 @@ func TestGooseNoUnboundMutation(t *testing.T) {
 				st.Goose.Target.HostKey = "ssh-ed25519 BBBB"
 			case "stale port":
 				st.Goose.Target.Port = 222
+			case "changed CA":
+				st.Goose.Target.SSHCAFingerprint = "different"
+			case "changed probe":
+				st.Goose.Target.Probe = []string{"changed"}
 			}
 			if err != nil {
 				t.Fatal(err)
@@ -189,6 +212,48 @@ func TestGooseNoUnboundMutation(t *testing.T) {
 		})
 	}
 }
+
+func TestGooseRequiresVerifiedHostForMigrationAndNoop(t *testing.T) {
+	for _, version := range []string{"0", "48"} {
+		dir, st := gooseFixture(t)
+		t.Setenv("OBSERVED", "v1 3.30.0 "+os.Getenv("BUNDLE")+" "+version)
+		g := &GooseAdapter{}
+		art, _, err := g.Plan(t.Context(), st, PlanOptions{WorkDir: dir, Mode: ModePatch})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, tc := range []struct{ source, digest string }{
+			{"database", ""},
+			{"database", NixOSOutputsSHA256(map[string]string{"db": "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-nixos-other"})},
+			{"database", NixOSOutputsSHA256(map[string]string{"other": os.Getenv("TEST_RUNNING")})},
+			{"other", st.Goose.VerifiedHostSHA256},
+		} {
+			st.Goose.ActivationStack, st.Goose.VerifiedHostSHA256 = tc.source, tc.digest
+			_, err := g.Apply(t.Context(), st, art, ApplyOptions{WorkDir: dir, Record: func(string, string, string) error {
+				t.Fatal("unexpected execution receipt")
+				return nil
+			}})
+			if err == nil || gooseCalls(t) != "observe" {
+				t.Fatalf("unverified generation reached helper for version %s: %v %q", version, err, gooseCalls(t))
+			}
+		}
+	}
+}
+
+func TestGooseRejectsAnInterveningHostActivation(t *testing.T) {
+	dir, st := gooseFixture(t)
+	g := &GooseAdapter{}
+	art, _, err := g.Plan(t.Context(), st, PlanOptions{WorkDir: dir, Mode: ModePatch})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TEST_RUNNING", "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-nixos-other")
+	_, err = g.Apply(t.Context(), st, art, ApplyOptions{WorkDir: dir, Record: func(string, string, string) error { return nil }})
+	if err == nil || gooseCalls(t) != "observe" {
+		t.Fatalf("changed generation reached migration helper: %v %q", err, gooseCalls(t))
+	}
+}
+
 func TestGoosePreviewAndVersionBounds(t *testing.T) {
 	dir, st := gooseFixture(t)
 	g := &GooseAdapter{}
