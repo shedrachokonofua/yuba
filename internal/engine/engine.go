@@ -22,6 +22,7 @@ const (
 // PlanArtifact is an engine-specific handle bound to the exact reviewed preview
 // (saved plan.bin for tofu, host baselines and built systems for nixos, playbook preview for ansible).
 type PlanArtifact struct {
+	Data            []byte `json:"-"` // Local engine payload, never serialized to the ledger or sent to clients.
 	FullRefresh     bool   // full, refreshed plan with no opaque CLI overrides
 	Cleanup         func() `json:"-"`
 	Path            string
@@ -68,6 +69,8 @@ type PlanOptions struct {
 }
 
 type ApplyOptions struct {
+	// Record persists a redacted checkpoint before the next irreversible step.
+	Record  func(target, phase, outcome string) error
 	WorkDir string
 	Env     map[string]string
 	Tracker *ProcessTracker

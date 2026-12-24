@@ -173,9 +173,10 @@ type GateConfig struct {
 // Host is one NixOS machine: which system it should run, where it is, and the
 // ssh host key that proves the machine at that address is this one.
 type Host struct {
-	Attr    string `yaml:"attr"`    // flake attribute; defaults to the host's name
-	Address string `yaml:"address"` // ssh destination, e.g. root@10.0.0.5
-	HostKey string `yaml:"host_key"`
+	Probe   []string `yaml:"probe"`   // External probe argv, invoked from the runner.
+	Attr    string   `yaml:"attr"`    // flake attribute; defaults to the host's name
+	Address string   `yaml:"address"` // ssh destination, e.g. root@10.0.0.5
+	HostKey string   `yaml:"host_key"`
 }
 
 var hostKeyRe = regexp.MustCompile(`^[a-z0-9@.-]+ [A-Za-z0-9+/]+=*$`)
@@ -191,7 +192,8 @@ func (h Host) validate() error {
 }
 
 type StackConfig struct {
-	Engine        string            `yaml:"engine"` // tofu | nixos | ansible
+	ApplyEnabled  bool              `yaml:"apply_enabled"` // Explicit opt-in for non-Tofu engines.
+	Engine        string            `yaml:"engine"`        // tofu | nixos | ansible
 	Dir           string            `yaml:"dir"`
 	StateBucket   string            `yaml:"state_bucket"`
 	StateKey      string            `yaml:"state_key"`
