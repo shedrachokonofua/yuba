@@ -143,6 +143,13 @@ func (a *nixosAttempt) apply(ctx context.Context, store string) error {
 		return nil
 	}
 	if _, err := a.call(ctx, "stage"); err != nil {
+		// The stage request may have reached the host before cancellation.
+		// An abort is idempotently scoped to this exact attempt.
+		if ctx.Err() != nil {
+			cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 20*time.Second)
+			defer cancel()
+			_, _ = a.call(cleanup, "abort")
+		}
 		return errors.Join(err, a.record("stage", "failed"))
 	}
 	fail := func(phase, outcome string, err error) error {
@@ -170,7 +177,14 @@ func (a *nixosAttempt) apply(ctx context.Context, store string) error {
 		return errors.Join(err, a.recover(ctx))
 	}
 	if _, err := a.call(ctx, "confirm"); err != nil {
-		return fail("promote", "unknown", err)
+		// A lost SSH reply may conceal a completed independent promotion.
+		// Only accept an exact, freshly verified, terminal host receipt.
+		checkpointErr := a.record("promote", "unknown")
+		recoveryErr := a.recover(ctx)
+		if errors.Is(recoveryErr, errNixOSPromoted) {
+			return errors.Join(checkpointErr, a.record("promote", "succeeded"))
+		}
+		return errors.Join(err, checkpointErr, recoveryErr)
 	}
 	return a.record("promote", "succeeded")
 }
@@ -228,10 +242,10 @@ func (a *nixosAttempt) call(ctx context.Context, action string) (string, error) 
 		input = nixosWatchdog
 	case "arm":
 		command += " " + strconv.Itoa(int(a.window/time.Second))
-	case "activate":
-		// Keep activation and its lock alive when the existing SSH session
-		// is lost or a runner is killed while starting the replacement sshd.
-		command = "systemd-run --quiet --wait --collect --unit=yuba-activate-" + a.id + " " + p.Running + "/sw/bin/bash " + nixosWatch + " activate " + a.id
+	case "activate", "confirm":
+		// Keep the worker, its output and its lock independent of the SSH
+		// session. Losing the client must not interrupt bootloader writes.
+		command = "systemd-run --quiet --wait --collect --setenv=PATH=" + p.Running + "/sw/bin:/run/wrappers/bin --unit=yuba-" + action + "-" + a.id + " " + p.Running + "/sw/bin/bash " + nixosWatch + " " + action + " " + a.id
 	}
 	ctx, cancel := context.WithTimeout(ctx, 4*time.Minute)
 	defer cancel()
@@ -242,19 +256,28 @@ func (a *nixosAttempt) call(ctx context.Context, action string) (string, error) 
 	return strings.TrimSpace(string(out)), nil
 }
 
+var errNixOSPromoted = errors.New("host verified durable NixOS promotion")
+
 func (a *nixosAttempt) recover(ctx context.Context) error {
 	// Abort merely asks the host to fire early. Loss of this request cannot
 	// disable the timer. Reconnect and check actual state before reporting it.
-	ctx, cancel := context.WithTimeout(ctx, a.window+90*time.Second)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), a.window+90*time.Second)
 	defer cancel()
-	_, _ = a.call(ctx, "abort")
+	accepted := false
 	for {
+		if !accepted {
+			_, err := a.call(ctx, "abort")
+			accepted = err == nil
+		}
 		switch status, _ := a.call(ctx, "status"); status {
 		case "rolled_back":
 			return a.record("recover", "rolled_back")
 		case "promoted":
-			// A lost response after durable promotion is not a rollback.
-			return a.record("promote", "succeeded")
+			return errNixOSPromoted
+		case "superseded":
+			return errors.Join(errors.New("outside change superseded the NixOS attempt before activation"), a.record("recover", "unknown"))
+		case "rollback_degraded":
+			return errors.Join(errors.New("old NixOS generation restored with unresolved service failures"), a.record("recover", "rolled_back"), a.record("recovery_probe", "failed"))
 		}
 		select {
 		case <-ctx.Done():

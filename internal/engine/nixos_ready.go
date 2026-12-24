@@ -9,7 +9,14 @@ exec 9>>/run/lock/yuba-nixos.lock
 flock -w 10 9
 if [[ -e /var/lib/yuba/nixos/state ]]; then
     read -r _ nixos_phase _ </var/lib/yuba/nixos/state
-    [[ $nixos_phase == promoted || $nixos_phase == rolled_back ]]
+    case "$nixos_phase" in
+        promoted|rolled_back|superseded) ;;
+        rollback_degraded)
+            nixos_failed=$(systemctl list-units --failed --plain --no-legend --no-pager)
+            [[ -z $nixos_failed ]]
+            ;;
+        *) exit 1 ;;
+    esac
 fi
 [[ $(systemctl show -p ActiveState --value yuba-nixos-rollback.timer) == inactive ]]
 running=$(readlink -e /run/current-system)

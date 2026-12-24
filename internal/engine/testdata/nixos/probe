@@ -1,9 +1,16 @@
 #!/usr/bin/env python3
 """Only contact the disposable guest's local service forward."""
+import os
 import socket
 import sys
+import time
 
-with socket.create_connection(("127.0.0.1", 25480), timeout=4) as conn:
+port = 25581 if os.environ.get("YUBA_NIXOS_LXC") == "1" else 25480
+with socket.create_connection(("127.0.0.1", port), timeout=4) as conn:
     actual = conn.makefile().readline(8).strip()
+if marker := os.environ.get("YUBA_FIXTURE_PROBE_MARKER"):
+    with open(marker, "w") as ready:
+        ready.write(actual)
+    time.sleep(60)
 print("external_service=" + actual)
 sys.exit(0 if actual == sys.argv[1] else 1)

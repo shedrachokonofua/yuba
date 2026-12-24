@@ -44,11 +44,12 @@ func TestNixOSDisposableGuest(t *testing.T) {
 	switch mode {
 	case "unchanged":
 		to, probe = from, from
-	case "probe-failure":
+	case "probe-failure", "new-unit", "stage-crash":
 		probe = "wrong"
 	case "broken-ssh":
 		to, probe = "C", "C"
-	case "success", "race", "ledger-loss", "kill-pre", "kill-post", "wrong-pin", "wrong-ca", "promotion-crash":
+	case "success", "race", "ledger-loss", "kill-pre", "kill-post", "wrong-pin", "wrong-ca", "promotion-crash",
+		"existing-unit", "cancel-probe", "superseded", "lost-confirm":
 	case "reverse":
 		from, to, probe = "B", "A", "A"
 	default:
@@ -58,12 +59,22 @@ func TestNixOSDisposableGuest(t *testing.T) {
 		Attr: to, Address: "root@127.0.0.1", Port: 25422, HostKey: strings.TrimPrefix(read("guest.hosts"), "yuba-lab "),
 		SSHCAFingerprint: ssh.FingerprintSHA256(ca), Probe: []string{filepath.Join(dir, "probe"), probe},
 	}
+	if os.Getenv("YUBA_NIXOS_LXC") == "1" {
+		host.Port = 25523
+	}
 	st := config.StackConfig{ApplyEnabled: true, Engine: "nixos", Flake: "path:" + dir + "/flake#nixosConfigurations", BuildStore: "file://" + dir + "/cache", Hosts: map[string]config.Host{"guest": host}}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	name, err := pinnedSSH(ctx, host, os.Environ(), "hostname", "")
 	if err != nil || string(name) != "yuba-lab\n" {
 		t.Fatalf("disposable host check failed %v", err)
+	}
+	if host.Port == 25523 {
+		output, err := pinnedSSH(ctx, host, os.Environ(), "systemd-detect-virt --container && systemctl is-active sshd.service sshd.socket", "")
+		if err != nil || string(output) != "lxc\ninactive\nactive\n" {
+			t.Fatalf("expected socket-activated LXC: %q %v", output, err)
+		}
+		fmt.Println("lxc sshd.service=inactive sshd.socket=active")
 	}
 	if mode == "wrong-pin" {
 		bad := host
@@ -219,16 +230,24 @@ echo "timeout race rejected expired confirm deadline=$deadline state=$phase"
 		}
 		return nil
 	}}
+	if mode == "cancel-probe" {
+		adapter.rollbackWindow = 40 * time.Second
+	}
+	checkFault := vmRecoveryFault(t, ctx, cancel, mode, host, plan, &opts)
 	result, err := adapter.Apply(ctx, st, art, opts)
+	checkFault()
 	fmt.Printf("drill=%s applied=%v failed=%v err=%v\n", mode, result.AppliedAddrs, result.FailedAddrs, err)
-	if mode == "probe-failure" || mode == "ledger-loss" || mode == "broken-ssh" || mode == "race" || mode == "promotion-crash" {
-		if err == nil || len(checkpoints) < 3 || checkpoints[len(checkpoints)-1] != "recover=rolled_back" {
-			t.Fatalf("bad change accepted or unverified recovery %v", checkpoints)
+	if checkVMReceipts(t, mode, err, checkpoints) {
+		if result.OutputsSHA256 != "" {
+			t.Fatal("failed run emitted generation proof")
 		}
 		return
 	}
 	if mode == "unchanged" && (len(result.AppliedAddrs) != 0 || admin(stateDigest) != originalState) {
 		t.Fatal("no-op modified state")
+	}
+	if err == nil && result.OutputsSHA256 != NixOSOutputsSHA256(map[string]string{"guest": plan.Candidate}) {
+		t.Fatal("missing verified generation evidence")
 	}
 	if err != nil {
 		t.Fatal(err)

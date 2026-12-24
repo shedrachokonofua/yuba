@@ -7,7 +7,10 @@ lab=$(cd "${1:?expected the prepared QEMU fixture directory}" && pwd)
 [[ -S $lab/console.sock && -S $lab/agent.sock && -f $lab/guest.hosts ]]
 [[ -f $lab/flake/flake.lock && -d $lab/cache ]]
 export SSH_AUTH_SOCK="$lab/agent.sock"
-export NIX_REMOTE="local?root=$lab/local-nix" XDG_CACHE_HOME="$lab/local-xdg"
+mkdir -p "$lab/local-nix"
+export NIX_REMOTE="local?root=$(cd "$lab/local-nix" && pwd -P)" XDG_CACHE_HOME="$lab/local-xdg"
+port=25422
+if [[ ${YUBA_NIXOS_LXC:-} == 1 ]]; then port=25523; fi
 export NIX_CONFIG=$'builders =\nexperimental-features = nix-command flakes\nsubstituters =\nallow-import-from-derivation = false\n'
 cd "$fixture/../../../.."
 go test -c ./internal/engine -o "$lab/engine.test"
@@ -19,7 +22,7 @@ guest() {
     ssh -F /dev/null -o IdentityFile=none -o StrictHostKeyChecking=yes \
         -o UserKnownHostsFile="$lab/guest.hosts" -o GlobalKnownHostsFile=/dev/null \
         -o HostKeyAlias=yuba-lab -o BatchMode=yes -o ConnectTimeout=4 \
-        -p 25422 root@127.0.0.1 "$@"
+        -p "$port" root@127.0.0.1 "$@"
 }
 [[ $(guest hostname) == yuba-lab ]]
 run() {
@@ -39,8 +42,14 @@ fi
 [[ $state == "$2" || $2 == unchanged ]]
 running=$(readlink -e /run/current-system)
 profile=$(readlink -e /nix/var/nix/profiles/system)
-entry=$(awk '/^default / {print $2}' /boot/loader/loader.conf)
-grep -Fq "init=$want/init " "/boot/loader/entries/$entry"
+if [[ $(systemd-detect-virt --container) == lxc ]]; then
+    entry=/sbin/init
+    [[ $(readlink -e "$entry") == "$want/init" ]] || grep -Fxq "exec $want/init" "$entry"
+    systemctl is-active --quiet sshd.socket
+else
+    entry=$(awk '/^default / {print $2}' /boot/loader/loader.conf)
+    grep -Fq "init=$want/init " "/boot/loader/entries/$entry"
+fi
 [[ $running == "$want" && $profile == "$want" ]]
 [[ ! -L /nix/var/nix/gcroots/yuba-nixos-old && ! -L /nix/var/nix/gcroots/yuba-nixos-new ]]
 if systemctl is-active --quiet yuba-nixos-rollback.timer; then exit 1; fi
@@ -83,7 +92,20 @@ kill_runner() {
 
 check A unchanged
 for drill in wrong-pin wrong-ca unchanged; do run "$drill"; check A unchanged; done
-for drill in probe-failure ledger-loss broken-ssh promotion-crash race; do run "$drill"; check A rolled_back; done
+for drill in probe-failure ledger-loss broken-ssh promotion-crash race existing-unit cancel-probe stage-crash; do
+    run "$drill"
+    check A rolled_back
+done
+run new-unit
+check A rollback_degraded
+run superseded
+check B superseded
+run reverse
+check A promoted
+run lost-confirm
+check B promoted
+run reverse
+check A promoted
 kill_runner kill-pre
 kill_runner kill-post
 kill_runner kill-post reboot
