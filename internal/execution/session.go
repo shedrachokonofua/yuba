@@ -9,8 +9,10 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"time"
 
+	"github.com/shedrachokonofua/yuba/internal/config"
 	"github.com/shedrachokonofua/yuba/internal/engine"
 	"github.com/shedrachokonofua/yuba/internal/ledger"
 )
@@ -113,6 +115,51 @@ func (s *Session) Open() error {
 	if h.PendingAudit != nil {
 		return s.flush(h.PendingAudit)
 	}
+	return nil
+}
+
+// RequireUpstream admits a migration only behind the pinned, completed NixOS
+// run that vouches for its host. Both runners call it before planning, so a
+// refusal contacts neither the host nor the database. Later changes to the
+// upstream head fail check, and the adapter compares the running generation.
+func (s *Session) RequireUpstream(st *config.StackConfig, stacks map[string]config.StackConfig) error {
+	if st.Engine != "goose" {
+		return nil
+	}
+	name := st.Goose.ActivationStack
+	refuse := func(why string) error {
+		return fmt.Errorf("upstream %q %s: %w", name, why, engine.ErrUnverifiedHost)
+	}
+	up, ok := stacks[name]
+	switch {
+	case !ok || up.Engine != "nixos" || !slices.Contains(s.Dependencies, name):
+		return refuse("is not a NixOS dependency")
+	case !up.ApplyEnabled:
+		return refuse("is preview-only")
+	}
+	h, tag, err := s.Store.GetHead(s.Guard.Context, name)
+	if errors.Is(err, ledger.ErrNotFound) {
+		return refuse("was never applied")
+	}
+	if err != nil {
+		return fmt.Errorf("read %s: %w", name, err)
+	}
+	// Ledger repair and an incomplete run may retain an older output digest.
+	switch {
+	case tag != s.Proof.Heads[name]:
+		return ErrChanged
+	case h.Engine != "nixos":
+		return refuse("has no NixOS record")
+	case h.Intent != nil:
+		return fmt.Errorf("%w on upstream %s", ErrInterrupted, name)
+	case h.RecoveryDebt != "" || h.PostApplyDue:
+		return refuse("requires recovery")
+	case h.PendingAudit != nil:
+		return refuse("has an incomplete audit")
+	case h.LiveOutputsSHA256 == "":
+		return refuse("has no verified output")
+	}
+	st.Goose.VerifiedHostSHA256 = s.Proof.Outputs[name]
 	return nil
 }
 
@@ -273,9 +320,8 @@ func (s *Session) Finish(res *engine.ApplyResult, applyErr error, noop bool) err
 			return nil
 		}
 		h.PostApplyDue = false
-		if r.Engine == "tofu" {
-			h.LiveOutputsSHA256 = ""
-		}
+		// A targeted run returns no host digest. Never keep the one it outdated.
+		h.LiveOutputsSHA256 = ""
 		h.Inputs = r.Inputs
 		if res != nil && res.OutputsSHA256 != "" {
 			h.LiveOutputsSHA256 = res.OutputsSHA256
@@ -290,9 +336,7 @@ func (s *Session) Finish(res *engine.ApplyResult, applyErr error, noop bool) err
 		h.AppliedDigest = s.Proof.InputDigest
 		if !r.WIP {
 			h.LastMainlineSHA = r.BaseSHA
-			if r.Engine == "tofu" {
-				h.MainlineOutputsSHA256 = ""
-			}
+			h.MainlineOutputsSHA256 = ""
 			if res != nil && res.OutputsSHA256 != "" {
 				h.MainlineOutputsSHA256 = res.OutputsSHA256
 			}

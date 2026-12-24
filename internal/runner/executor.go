@@ -141,6 +141,9 @@ func (e *RealExecutor) RunPlan(ctx context.Context, req *SubmitMsg, out io.Write
 		if err := e.session.Open(); err != nil {
 			return nil, nil, nil, err
 		}
+		if err := e.session.RequireUpstream(&st, cfg.Stacks); err != nil {
+			return nil, nil, nil, err
+		}
 		ctx = guard.Context
 	}
 	mirrorDir := ""

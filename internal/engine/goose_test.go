@@ -240,6 +240,32 @@ func TestGooseRequiresVerifiedHostForMigrationAndNoop(t *testing.T) {
 	}
 }
 
+func TestGoosePlansNoMutationOnAnUnverifiedHost(t *testing.T) {
+	for name, digest := range map[string]string{
+		"missing":   "",
+		"malformed": "'; true #",
+		"stale":     NixOSOutputsSHA256(map[string]string{"db": "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-nixos-other"}),
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir, st := gooseFixture(t)
+			st.Goose.VerifiedHostSHA256 = digest
+			for _, mode := range []Mode{ModePatch, ModeReconcile} {
+				_, _, err := (&GooseAdapter{}).Plan(t.Context(), st, PlanOptions{WorkDir: dir, Mode: mode})
+				if !errors.Is(err, ErrUnverifiedHost) {
+					t.Fatalf("%s: %v", mode, err)
+				}
+			}
+			if _, err := os.Stat(os.Getenv("TEST_LOG")); !os.IsNotExist(err) {
+				t.Fatalf("database helper ran: %q", gooseCalls(t))
+			}
+			// A preview may still show the pending migration.
+			if _, _, err := (&GooseAdapter{}).Plan(t.Context(), st, PlanOptions{WorkDir: dir, Mode: ModePlan}); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
 func TestGooseRejectsAnInterveningHostActivation(t *testing.T) {
 	dir, st := gooseFixture(t)
 	g := &GooseAdapter{}

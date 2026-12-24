@@ -84,6 +84,10 @@ func (s *Session) Apply(adapter engine.Adapter, st config.StackConfig, art *engi
 	opts.Record = s.Checkpoint
 	res := &engine.ApplyResult{}
 	if !s.plannedNoop || st.Engine != "tofu" {
+		if st.Engine == "goose" {
+			// Begin rechecked this pinned output under the lease.
+			st.Goose.VerifiedHostSHA256 = s.Proof.Outputs[st.Goose.ActivationStack]
+		}
 		var err error
 		res, err = adapter.Apply(ctx, st, art, opts)
 		if err == nil && res != nil {

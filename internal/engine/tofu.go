@@ -469,6 +469,8 @@ func FailureReason(err error) string {
 		return "plan_changed"
 	case errors.Is(err, ErrStateLock):
 		return "state_lock"
+	case errors.Is(err, ErrUnverifiedHost):
+		return "upstream_unverified"
 	case errors.Is(err, context.Canceled):
 		return "cancelled"
 	case errors.Is(err, context.DeadlineExceeded):

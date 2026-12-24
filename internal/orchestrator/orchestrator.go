@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -220,6 +221,15 @@ func (o *Orchestrator) RunStacks(ctx context.Context, stackArgs []string, opts O
 			depErr := fmt.Errorf("skipped because upstream stack %s failed", failedDep)
 			fmt.Fprintf(opts.Out, "✗ stack %s: %v\n", stName, depErr)
 			failedStacks[stName] = depErr
+			continue
+		}
+
+		// The host may still run an older verified generation. A migration must
+		// not go ahead of the activation this invocation put off.
+		if st.Engine == "goose" && slices.Contains(deferredWIP, st.Goose.ActivationStack) {
+			decision(ctx, stName, "skipped", "deferred dependency")
+			fmt.Fprintf(opts.Out, "⚠ stack %s: deferred because upstream %s was deferred\n", stName, st.Goose.ActivationStack)
+			deferredWIP = append(deferredWIP, stName)
 			continue
 		}
 
@@ -875,6 +885,9 @@ func (o *Orchestrator) runLocal(
 				fmt.Fprintf(opts.Out, "stack %s: skipped after acquiring lease (%s)\n", stackName, reason)
 				return nil
 			}
+		}
+		if err := session.RequireUpstream(&st, o.Cfg.Stacks); err != nil {
+			return err
 		}
 		// Publish immutable per-run WIP snapshot ONLY after holding the lease and passing guards.
 		if isWIP && opts.Mode == engine.ModePatch {

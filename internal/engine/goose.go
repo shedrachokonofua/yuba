@@ -43,13 +43,20 @@ type goosePlan struct {
 }
 
 var gooseObservation = regexp.MustCompile(`^v1 ([0-9]+\.[0-9]+\.[0-9]+) ([0-9a-f]{64}) (0|[1-9][0-9]{0,17})$`)
+var hostDigest = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
 // Each phase takes the same host lock as NixOS activation and checks the
 // selected boot entry. A test generation may expose the right SQL before its
 // activation is confirmed. Neither it nor a subsequent switch is acceptable.
+// Before a mutation, observe also compares the running system with the digest
+// from NixOSOutputsSHA256, so a stale one never reaches the database helper.
 const gooseLaunch = `
 if [[ $1 == observe ]]; then
     printf '%s\n' "$running"
+    if [[ $# -gt 1 ]]; then
+        verified=$(printf '{"%s":"%s"}' "$2" "$running" | sha256sum)
+        [[ ${verified%% *} == "$3" ]] || { echo unverified; exit 0; }
+    fi
     if [[ -x ` + gooseHelper + ` ]]; then
         exec ` + gooseHelper + ` observe
     fi
@@ -60,8 +67,11 @@ fi
 exec ` + gooseHelper + ` "$1" <<< "$3 $4 $5 $6"
 `
 
-func (p goosePlan) call(ctx context.Context, env map[string]string, phase string) ([]byte, error) {
+func (p goosePlan) call(ctx context.Context, env map[string]string, phase, verified string) ([]byte, error) {
 	command := "bash -s -- " + phase
+	if verified != "" {
+		command += fmt.Sprintf(" '%s' %s", p.Host, verified)
+	}
 	if phase != "observe" {
 		// Only validated store paths, versions and a SHA cross the remote
 		// shell boundary. The CLI and SQL live in the promoted generation.
@@ -78,7 +88,7 @@ func (p goosePlan) call(ctx context.Context, env map[string]string, phase string
 }
 
 func (p goosePlan) request(ctx context.Context, env map[string]string, phase string) error {
-	out, err := p.call(ctx, env, phase)
+	out, err := p.call(ctx, env, phase, "")
 	if err != nil {
 		return fmt.Errorf("goose %s on %s: %w", phase, p.Host, err)
 	}
@@ -97,15 +107,24 @@ func (g *GooseAdapter) Plan(ctx context.Context, st config.StackConfig, opts Pla
 		return nil, nil, err
 	}
 	p := goosePlan{Host: st.Goose.Host, ActivationStack: st.Goose.ActivationStack, Target: st.Goose.Target, Dir: st.Dir, Bundle: b}
+	var verified string
+	if opts.Mode != ModePlan {
+		if verified = st.Goose.VerifiedHostSHA256; !hostDigest.MatchString(verified) {
+			return nil, nil, fmt.Errorf("goose on %s: %w by %q", p.Host, ErrUnverifiedHost, p.ActivationStack)
+		}
+	}
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
-	out, err := p.call(ctx, opts.Env, "observe")
+	out, err := p.call(ctx, opts.Env, "observe", verified)
 	if err != nil {
 		return nil, nil, fmt.Errorf("goose observation on %s: %w", p.Host, err)
 	}
 	running, observed, ok := strings.Cut(string(out), "\n")
 	if !ok || !storePath.MatchString(running) {
 		return nil, nil, errors.New("goose needs an activated, bootable NixOS generation")
+	}
+	if observed == "unverified\n" {
+		return nil, nil, fmt.Errorf("goose on %s: running %w by %q", p.Host, ErrUnverifiedHost, p.ActivationStack)
 	}
 	p.Running = running
 	if m := gooseObservation.FindStringSubmatch(strings.TrimSpace(observed)); m != nil {
@@ -177,7 +196,7 @@ func (*GooseAdapter) Apply(ctx context.Context, st config.StackConfig, art *Plan
 	// The pinned dependency must cover this exact name and boot generation.
 	want := NixOSOutputsSHA256(map[string]string{p.Host: p.Running})
 	if want == "" || st.Goose.VerifiedHostSHA256 != want {
-		return nil, fmt.Errorf("goose requires verified NixOS generation from %q", p.ActivationStack)
+		return nil, fmt.Errorf("goose on %s: %w by %q", p.Host, ErrUnverifiedHost, p.ActivationStack)
 	}
 	bundle, err := readGooseBundle(opts.WorkDir, st.Dir)
 	if err != nil || bundle != p.Bundle {

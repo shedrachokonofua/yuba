@@ -4,7 +4,12 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 )
+
+// ErrUnverifiedHost refuses a dependent mutation whose NixOS generation has no
+// current, complete verification in the ledger.
+var ErrUnverifiedHost = errors.New("NixOS generation is not verified")
 
 // NixOSOutputsSHA256 binds every host name to its verified generation. A
 // dependent engine can compare observed paths to this receipt before mutation.
