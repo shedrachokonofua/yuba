@@ -31,7 +31,7 @@ ca() {
 healthy() {
     systems "$1" "$2"
     systemctl is-active --quiet multi-user.target
-    systemctl is-active --quiet sshd.service
+    systemctl is-active --quiet sshd.service || systemctl is-active --quiet sshd.socket
     ca "" "$3"
     [[ $(/run/current-system/sw/bin/sshd -T -f /etc/ssh/sshd_config |
         awk 'tolower($1) == "trustedusercakeys" { print $2 }') == /etc/ssh/ca_user_key.pub ]]
@@ -46,7 +46,21 @@ save() {
 unoccupied() {
     if [[ -e $dir/state ]]; then
         read -r _ previous _ <"$dir/state"
-        [[ $previous == promoted || $previous == rolled_back ]]
+        case "$previous" in
+            promoted|rolled_back|superseded) return 0 ;;
+            rollback_degraded)
+                if [[ $action == unchanged ]]; then
+                    remaining=$(failed_units)
+                    [[ -z $remaining ]]
+                fi
+                ;;
+            staging)
+                # Power loss or a killed installer between journaling and
+                # starting the timer. No activation was allowed to begin.
+                [[ $action == stage && $(systemctl show -p ActiveState --value "$unit.timer") == inactive ]]
+                ;;
+            *) return 1 ;;
+        esac
     fi
 }
 armed() {
@@ -71,11 +85,24 @@ disarm() {
     systemctl daemon-reload
     rm -f "$roots/yuba-nixos-old" "$roots/yuba-nixos-new"
 }
+failed_units() {
+    systemctl list-units --failed --plain --no-legend --no-pager |
+        awk 'NF {print $1}' | LC_ALL=C sort -u
+}
+baseline_failures_only() {
+    # Exit 4 can also mean a user activation or restart job failed. Never
+    # attribute an unexplained error to an empty failed-unit list.
+    failed_units >"$dir/failed.after" || return 1
+    [[ -s $dir/failed.after ]] || return 1
+    LC_ALL=C comm -13 "$dir/failed.before" "$dir/failed.after" >"$dir/failed.new" || return 1
+    [[ ! -s $dir/failed.new ]]
+}
 recover() {
+    local result=rolled_back rc=0
     case "$phase" in
         staging|armed)
             # No activation began. Never revert an unrelated outside change.
-            systems "$old" "$old"
+            systems "$old" "$old" || result=superseded
             ;;
         testing|tested|promoting|recovering)
             save recovering
@@ -83,13 +110,17 @@ recover() {
                 timeout -k 10 60 nix-env --profile "$profile" --set "$old"
             fi
             # switch also repairs a bootloader partially written by promotion.
-            timeout -k 10 180 "$old/bin/switch-to-configuration" switch
+            timeout -k 10 180 "$old/bin/switch-to-configuration" switch || rc=$?
+            (( rc == 0 || rc == 4 )) || return "$rc"
             systems "$old" "$old"
+            if (( rc == 4 )) && ! baseline_failures_only; then
+                result=rollback_degraded
+            fi
             ;;
         *) exit 1 ;;
     esac
     sync_boot
-    save rolled_back
+    save "$result"
     disarm
 }
 
@@ -110,12 +141,18 @@ if [[ $action == stage ]]; then
         [[ -x $old/sw/bin/$exe ]]
     done
     install -d -m 0700 "$dir"
+    install -d -m 0755 "$units" "$units/timers.target.wants"
+    # A working transient timer is insufficient across a reboot. Refuse
+    # installations whose recovery journal, units or GC roots are on RAM.
+    for path in "$dir" "$units" "$units/timers.target.wants" "$roots"; do
+        fs=$(stat -f -c %T "$path")
+        [[ $fs != tmpfs && $fs != ramfs ]]
+    done
     install -m 0700 "$0" "$dir/watch"
     ln -sfn "$old" "$roots/yuba-nixos-old"
     # A staging lease also cleans up a runner lost in the middle of nix copy.
     boot=$(boot_id)
     deadline=$(( $(now) + 1800 ))
-    install -d -m 0755 "$units" "$units/timers.target.wants"
     cat >"$units/$unit.service" <<EOF
 [Unit]
 Description=Recover the pending Yuba NixOS attempt
@@ -137,12 +174,13 @@ OnUnitInactiveSec=2s
 AccuracySec=1s
 EOF
     chmod 0644 "$units/$unit.service" "$units/$unit.timer"
+    # Journal before making the timer startable on this or a future boot.
+    save staging
     ln -sfn "../$unit.timer" "$units/timers.target.wants/$unit.timer"
     sync -f "$units"
     systemctl daemon-reload
     systemctl start "$unit.timer"
     armed
-    save staging
     exit 0
 fi
 
@@ -172,7 +210,10 @@ case "$action" in
         systems "$old" "$old"
         armed
         valid
+        rm -f "$dir/failed.after" "$dir/failed.new"
+        failed_units >"$dir/failed.before"
         save testing
+        # Any nonzero candidate exit aborts promotion, including exit 4.
         timeout -k 10 180 "$new/bin/switch-to-configuration" test
         systems "$new" "$old"
         armed
@@ -202,12 +243,15 @@ case "$action" in
         ;;
     watchdog)
         case "$phase" in
-            rolled_back|promoted) disarm ;;
+            rolled_back|rollback_degraded|superseded|promoted) disarm ;;
             *) if ! valid; then recover; fi ;;
         esac
         ;;
     abort)
-        [[ $phase != promoted && $phase != rolled_back ]]
+        case "$phase" in
+            staging|armed|testing|tested|promoting|recovering) ;;
+            *) exit 1 ;;
+        esac
         deadline=0
         save "$phase"
         systemctl start --no-block "$unit.service"
@@ -215,7 +259,8 @@ case "$action" in
     status)
         case "$phase" in
             promoted) healthy "$new" "$new" "$fingerprint" ;;
-            rolled_back) systems "$old" "$old" ;;
+            rolled_back|rollback_degraded) systems "$old" "$old" ;;
+            superseded) ;;
             *) exit 1 ;;
         esac
         printf '%s\n' "$phase"

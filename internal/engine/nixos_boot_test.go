@@ -18,6 +18,7 @@ func TestNixOSBootSelection(t *testing.T) {
 	}{
 		{"systemd-boot", map[string]string{"boot/loader/loader.conf": "default nixos-1.conf\n", "boot/loader/entries/nixos-1.conf": "options ro init=" + path + "/init\n"}, true},
 		{"one shot", map[string]string{"boot/loader/loader.conf": "default nixos-1.conf\n", "boot/loader/entries/nixos-1.conf": "options init=" + path + "/init\n", "sys/firmware/efi/efivars/LoaderEntryOneShot-x": "override"}, false},
+		{"persistent override", map[string]string{"boot/loader/loader.conf": "default nixos-1.conf\n", "boot/loader/entries/nixos-1.conf": "options init=" + path + "/init\n", "sys/firmware/efi/efivars/LoaderEntryDefault-x": "override"}, false},
 		{"GRUB", map[string]string{"boot/grub/grub.cfg": grub}, true},
 		{"GRUB saved", map[string]string{"boot/grub/grub.cfg": strings.Replace(grub, "default=0", "default=saved", 1)}, false},
 		{"GRUB next", map[string]string{"boot/grub/grub.cfg": grub, "boot/grub/grubenv": "next_entry=1\n"}, false},
