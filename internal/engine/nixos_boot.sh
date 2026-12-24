@@ -3,8 +3,11 @@
 boot_target() {
     local init entry root=${1:-}
     if [[ -e $root/boot/loader/loader.conf ]]; then
-        if compgen -G "$root/sys/firmware/efi/efivars/LoaderEntryOneShot-*" >/dev/null ||
-           compgen -G "$root/sys/firmware/efi/efivars/LoaderEntryDefault-*" >/dev/null; then return 1; fi
+        # No compgen: a bash built without completion lacks it, and the missing
+        # command would read as "no override".
+        for entry in "$root"/sys/firmware/efi/efivars/LoaderEntry{OneShot,Default}-*; do
+            [[ ! -e $entry ]] || return 1
+        done
         entry=$(awk '$1 == "default" { print $2 }' "$root/boot/loader/loader.conf")
         [[ $entry =~ ^[a-zA-Z0-9_.@-]+\.conf$ ]] || return 1
         init=$(awk '$1 == "options" {
