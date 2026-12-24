@@ -616,24 +616,52 @@ func (c *Config) DetectStacks(cwd string, changedFiles []string) ([]string, erro
 		return c.ResolveOrder(c.StackNames())
 	}
 
-	matched := map[string]bool{}
-	for _, file := range changedFiles {
-		fileMatchedAny := false
+	result, err := c.SelectPaths(changedFiles)
+	if err != nil {
+		return nil, err
+	}
+	if len(result.Unmatched) != 0 {
+		// Preserve the conservative implicit default used by plan/apply.
+		return c.ResolveOrder(c.StackNames())
+	}
+	return result.Stacks, nil
+}
+
+// Selection exposes exact watch matches before ledger and host access. An
+// unmatched file is not evidence that some other matched stack covers it.
+type Selection struct {
+	Stacks    []string            `json:"stacks"`
+	Matches   map[string][]string `json:"matches"`
+	Unmatched []string            `json:"unmatched"`
+}
+
+func (c *Config) SelectPaths(files []string) (Selection, error) {
+	result := Selection{Stacks: []string{}, Matches: map[string][]string{}, Unmatched: []string{}}
+	selected := []string{}
+	for _, file := range files {
+		if !filepath.IsLocal(file) || filepath.ToSlash(filepath.Clean(file)) != file || file == "." {
+			return Selection{}, fmt.Errorf("expected a repository-relative file, got %q", file)
+		}
+		if _, ok := result.Matches[file]; ok {
+			continue
+		}
+		result.Matches[file] = []string{}
 		for _, name := range c.StackNames() {
 			if c.StackMatchesFile(name, file) {
-				matched[name] = true
-				fileMatchedAny = true
+				result.Matches[file] = append(result.Matches[file], name)
+				selected = append(selected, name)
 			}
 		}
-		if !fileMatchedAny {
-			// Conservative fallback: unmatched shared file affects all stacks.
-			return c.ResolveOrder(c.StackNames())
+		if len(result.Matches[file]) == 0 {
+			result.Unmatched = append(result.Unmatched, file)
 		}
 	}
-
-	selected := make([]string, 0, len(matched))
-	for k := range matched {
-		selected = append(selected, k)
+	if len(selected) > 0 {
+		order, err := c.ResolveOrder(selected)
+		if err != nil {
+			return Selection{}, err
+		}
+		result.Stacks = order
 	}
-	return c.ResolveOrder(selected)
+	return result, nil
 }

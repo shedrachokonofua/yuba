@@ -46,7 +46,7 @@ func newRootCmd() *cobra.Command {
 
 	root := &cobra.Command{
 		Use:           "yuba",
-		Short:         "The thin, multiplayer skin on top of OpenTofu, NixOS, and Ansible",
+		Short:         "Plan and verify changes with OpenTofu, NixOS, Goose, and VyOS",
 		SilenceUsage:  true,
 		SilenceErrors: true,
 	}
@@ -96,6 +96,32 @@ func newRootCmd() *cobra.Command {
 		}
 		return cfg, store, gitx.Open(cfg.RepoRoot), nil
 	}
+
+	// Keep selection strictly offline. In particular, never mint provider or
+	// ledger credentials just to explain a changed file in an MR.
+	root.AddCommand(&cobra.Command{
+		Use:   "select [repo-relative files...]",
+		Short: "Show exact watch matches and unmatched paths as JSON (offline)",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			cwd, err := os.Getwd()
+			if err != nil {
+				return err
+			}
+			path, err := config.Discover(cwd)
+			if err != nil {
+				return err
+			}
+			cfg, err := config.Load(path, profileFlag)
+			if err != nil {
+				return err
+			}
+			result, err := cfg.SelectPaths(args)
+			if err != nil {
+				return err
+			}
+			return json.NewEncoder(cmd.OutOrStdout()).Encode(result)
+		},
+	})
 
 	// yuba init
 	root.AddCommand(&cobra.Command{

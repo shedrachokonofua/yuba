@@ -173,3 +173,26 @@ func TestNixOSHostsNeedAnAddressAndAHostKey(t *testing.T) {
 		}
 	}
 }
+
+func TestSelectPathsPreservesUncoveredChanges(t *testing.T) {
+	c := Config{Stacks: map[string]StackConfig{
+		"host":      {Watch: []string{"nix/host/**", "shared/**"}},
+		"db":        {DependsOn: []string{"host"}, Watch: []string{"shared/**"}},
+		"unrelated": {Watch: []string{"nix/other/**"}},
+	}}
+	result, err := c.SelectPaths([]string{"nix/host/default.nix", "shared/schema.sql", "unknown.cfg", "shared/schema.sql"})
+	if err != nil || !reflect.DeepEqual(result.Stacks, []string{"host", "db"}) ||
+		!reflect.DeepEqual(result.Matches["nix/host/default.nix"], []string{"host"}) ||
+		!reflect.DeepEqual(result.Unmatched, []string{"unknown.cfg"}) {
+		t.Fatalf("%+v %v", result, err)
+	}
+	empty, err := c.SelectPaths(nil)
+	if err != nil || len(empty.Stacks) != 0 || len(empty.Unmatched) != 0 {
+		t.Fatalf("%+v %v", empty, err)
+	}
+	for _, bad := range []string{"/abs", "../escape", "./path", ""} {
+		if _, err := c.SelectPaths([]string{bad}); err == nil {
+			t.Fatalf("accepted %q", bad)
+		}
+	}
+}
