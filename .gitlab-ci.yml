@@ -15,15 +15,15 @@ variables:
 
 include:
   - project: so/ci-templates
-    ref: b349b6a6fb975439c3f956696761263b0dc0643e
+    ref: e6ffcce434709bd6f619cc08ef84277aed63bcb0
     file: /templates-v2/workflow/template.yml
     inputs:
       mode: mr-default-tag
   - project: so/ci-templates
-    ref: b349b6a6fb975439c3f956696761263b0dc0643e
+    ref: e6ffcce434709bd6f619cc08ef84277aed63bcb0
     file: /templates-v2/nix-build/template.yml
     inputs:
-      module_sha: b349b6a6fb975439c3f956696761263b0dc0643e
+      module_sha: e6ffcce434709bd6f619cc08ef84277aed63bcb0
       job_name: nix-build
       stage: build
       command: "nix build --no-link --print-out-paths"
