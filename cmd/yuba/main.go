@@ -35,7 +35,7 @@ func main() {
 
 	if err := newRootCmd().ExecuteContext(ctx); err != nil {
 		fmt.Fprintf(os.Stderr, "yuba: %v\n", err)
-		if (errors.Is(err, orchestrator.ErrWIPDeferred) || errors.Is(err, orchestrator.ErrUpstreamDeferred)) && !errors.Is(err, orchestrator.ErrWIPExpired) {
+		if (errors.Is(err, orchestrator.ErrWIPDeferred) || errors.Is(err, orchestrator.ErrUpstreamDeferred) || errors.Is(err, engine.ErrPreflightBlocked)) && !errors.Is(err, orchestrator.ErrWIPExpired) {
 			os.Exit(2)
 		}
 		os.Exit(1)

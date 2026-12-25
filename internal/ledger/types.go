@@ -85,6 +85,7 @@ type Head struct {
 	LastMainlineSHA         string                        `json:"last_mainline_sha,omitempty"`
 	LastConvergedSHA        string                        `json:"last_converged_sha,omitempty"`
 	LastAttemptedSHA        string                        `json:"last_attempted_sha,omitempty"`
+	FailedPlanSHA256        string                        `json:"failed_plan_sha256,omitempty"`
 	LastAppliedSHA          string                        `json:"last_applied_sha,omitempty"`
 	LastRunID               string                        `json:"last_run_id,omitempty"`
 	LastAppliedBy           *Actor                        `json:"last_applied_by,omitempty"`

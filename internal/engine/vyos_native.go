@@ -195,14 +195,22 @@ def transaction():
         send("discard")
         return
     if diff:
-        check(step == "commit" and before == active() == saved() and not timer(), "stale")
-        for image, _ in containers.values():
-            check(image and subprocess.call(["sudo", "-n", "podman", "image", "exists", "--", image],
-                  stdin=subprocess.DEVNULL, timeout=15) == 0, "image_missing")
-        ssh = any(d.split()[1:3] in (["service", "ssh"], ["system", "login"]) for d in diff)
-        # A soft rollback can regenerate sshd again without the CA hook.
-        # For SSH edits the saved config must return through the boot path.
-        check(m.max_revisions > 0 and (not ssh or m.reboot_unconfirmed), "rollback_unsafe")
+        def preflight():
+            check(before == active() == saved() and not timer(), "stale")
+            for image, _ in containers.values():
+                check(image and subprocess.call(["sudo", "-n", "podman", "image", "exists", "--", image],
+                      stdin=subprocess.DEVNULL, timeout=15) == 0, "image_missing")
+            ssh = any(d.split()[1:3] in (["service", "ssh"], ["system", "login"]) for d in diff)
+            # A soft rollback can regenerate sshd again without the CA hook.
+            # For SSH edits the saved config must return through the boot path.
+            check(m.max_revisions > 0 and (not ssh or m.reboot_unconfirmed), "rollback_unsafe")
+            return ssh
+        if step == "preflight":
+            preflight()
+            send("preflight")
+            step = read()
+        check(step == "commit", "stale")
+        ssh = preflight()
         env = session.get_session_env()
         env.update(IN_COMMIT_CONFIRM="t", COMMIT_CONFIRM_TIME="5")
         started = time.monotonic()
@@ -213,7 +221,7 @@ def transaction():
             env.pop("IN_COMMIT_CONFIRM", None)
             env.pop("COMMIT_CONFIRM_TIME", None)
         token = timer()
-        check(token and active() == after and saved() == before, "stale")
+        check(token and active() == after and saved() == before, "commit_unverified")
         send("commit")
         # Repair immediately, even while the runner is recording its receipt.
         trust(req["ca"], repair=ssh)

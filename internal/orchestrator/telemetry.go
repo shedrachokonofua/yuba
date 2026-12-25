@@ -141,7 +141,7 @@ func decision(ctx context.Context, stack, result, reason string) {
 		return
 	}
 	code := "other"
-	for _, prefix := range []string{"interrupted apply", "pending audit", "previous targeted run", "not yet in ledger", "active WIP lease", "recovery debt", "upstream", "no converged SHA", "uncommitted changes", "already converged", "cannot diff", "changed since", "no changes since", "failed dependency", "local only"} {
+	for _, prefix := range []string{"interrupted apply", "pending audit", "previous targeted run", "not yet in ledger", "active WIP lease", "paused after failed apply", "recovery debt", "upstream", "no converged SHA", "uncommitted changes", "already converged", "cannot diff", "changed since", "no changes since", "failed dependency", "local only"} {
 		if strings.HasPrefix(reason, prefix) {
 			code = strings.ReplaceAll(strings.ToLower(prefix), " ", "_")
 			break
@@ -243,7 +243,7 @@ func errorOutcome(err error) string {
 	switch {
 	case errors.Is(err, ErrWIPExpired):
 		return "expired"
-	case errors.Is(err, ErrWIPDeferred), errors.Is(err, ErrUpstreamDeferred):
+	case errors.Is(err, ErrWIPDeferred), errors.Is(err, ErrUpstreamDeferred), errors.Is(err, engine.ErrPreflightBlocked):
 		return "deferred"
 	case errors.Is(err, ErrWIPBlocked):
 		return "blocked"

@@ -287,7 +287,9 @@ func (s *Session) Finish(res *engine.ApplyResult, applyErr error, noop bool) err
 	}
 	if applyErr != nil {
 		r.Status, r.Outcome, r.Reason = "FAILED", "failed", engine.FailureReason(applyErr)
-		if len(r.AppliedAddrs) > 0 {
+		if errors.Is(applyErr, engine.ErrPreflightBlocked) {
+			r.Outcome = "deferred"
+		} else if len(r.AppliedAddrs) > 0 {
 			r.Outcome = "partial"
 		}
 		if errors.Is(applyErr, ErrPostApply) {
@@ -317,7 +319,14 @@ func (s *Session) Finish(res *engine.ApplyResult, applyErr error, noop bool) err
 		if r.EngineVersion != "" {
 			h.EngineVersion = r.EngineVersion
 		}
-		h.LastRunID, h.LastAttemptedSHA = r.RunID, r.BaseSHA
+		h.LastRunID = r.RunID
+		if errors.Is(applyErr, engine.ErrPreflightBlocked) {
+			// Preflight refused before touching the target: clear the intent
+			// without recording recovery debt, wiping live outputs, or
+			// advancing LastAttemptedSHA/FailedPlanSHA256.
+			return nil
+		}
+		h.LastAttemptedSHA = r.BaseSHA
 		if r.StateFingerprint != "" {
 			h.StateFingerprint = r.StateFingerprint
 		}
@@ -340,9 +349,13 @@ func (s *Session) Finish(res *engine.ApplyResult, applyErr error, noop bool) err
 		if applyErr != nil {
 			h.RecoveryDebt = fmt.Sprintf("apply failed at %.8s (run %s)", r.BaseSHA, r.RunID)
 			h.LiveOutputsSHA256 = ""
+			if engine.PausesOnFailure(r.Engine) && r.PlanSHA256 != "" {
+				h.FailedPlanSHA256 = r.PlanSHA256
+			}
 			return nil
 		}
 		h.PostApplyDue = false
+		h.FailedPlanSHA256 = ""
 		// A targeted run returns no host digest. Never keep the one it outdated.
 		h.LiveOutputsSHA256 = ""
 		h.Inputs = r.Inputs

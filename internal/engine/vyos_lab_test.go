@@ -80,7 +80,7 @@ func TestVyOSGuest(t *testing.T) {
 	}
 	t.Run("missed_confirm", func(t *testing.T) {
 		got, err := run("yuba-unconfirmed", true, false)
-		if err == nil || fmt.Sprint(got) != "[commit_confirm=unknown commit_confirm=succeeded ssh_ca=succeeded external_probe=failed]" {
+		if err == nil || fmt.Sprint(got) != "[preflight=succeeded commit_confirm=unknown commit_confirm=succeeded ssh_ca=succeeded external_probe=failed]" {
 			t.Fatalf("failed probe should leave commit-confirm armed: %v (%v)", err, got)
 		}
 		select {
@@ -96,7 +96,7 @@ func TestVyOSGuest(t *testing.T) {
 	t.Run("confirm_and_save", func(t *testing.T) {
 		for _, name := range []string{"yuba-confirmed", "vyos"} {
 			got, err := run(name, false, false)
-			if err != nil || fmt.Sprint(got) != "[commit_confirm=unknown commit_confirm=succeeded ssh_ca=succeeded external_probe=succeeded confirm=unknown confirm=succeeded save=unknown save=succeeded readback=succeeded]" {
+			if err != nil || fmt.Sprint(got) != "[preflight=succeeded commit_confirm=unknown commit_confirm=succeeded ssh_ca=succeeded external_probe=succeeded confirm=unknown confirm=succeeded save=unknown save=succeeded readback=succeeded]" {
 				t.Fatalf("successful change did not persist: %v (%v)", err, got)
 			}
 		}

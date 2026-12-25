@@ -39,6 +39,8 @@ func Repair(ctx context.Context, s ledger.Store, stack, repoID, sha, fingerprint
 			}
 			h.PendingAudit = record
 			h.RecoveryDebt = fmt.Sprintf("interrupted run %s requires verification", i.RunID)
+		} else {
+			h.FailedPlanSHA256 = ""
 		}
 		h.AppliedDigest = ""
 		h.LastMainlineSHA = sha

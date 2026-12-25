@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -10,6 +11,16 @@ import (
 	"github.com/shedrachokonofua/yuba/internal/config"
 	"github.com/shedrachokonofua/yuba/internal/ledger"
 )
+
+// ErrPreflightBlocked marks a refusal completed before any mutating command
+// reached the target. It leaves no unknown outcome and requires no ledger repair.
+var ErrPreflightBlocked = errors.New("blocked by preflight check (target not touched)")
+
+// PausesOnFailure reports whether a failed apply should stop automatic retries
+// under --changed until desired config changes or an operator runs it explicitly.
+func PausesOnFailure(engineName string) bool {
+	return engineName == "vyos"
+}
 
 type Mode string
 
