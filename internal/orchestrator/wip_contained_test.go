@@ -91,7 +91,8 @@ const (
 	changed      = "one!\n2\n3\n4\n5\n6\n7\n8\n9\n"
 	changedLater = "one!\n2\n3\n4\n5\n6\n7\n8\nnine!\n"
 	onlyLater    = "1\n2\n3\n4\n5\n6\n7\n8\nnine!\n"
-	notContained = "does not contain all"
+	notContained = "does not contain the snapshot's change"
+	notMergeable = "cannot be merged"
 )
 
 // branchWork commits a change to app/a on a branch and leases it.
@@ -150,7 +151,7 @@ func TestWIPStaysWhenOnlyAPartLanded(t *testing.T) {
 	r.want(false, notContained)
 	r.write("app/b", "uncommitted\n")
 	r.commit("the rest, without the new file")
-	r.want(false, notContained)
+	r.want(false, "app/new")
 	r.write("app/new", "untracked\n")
 	r.write("app/c", "more\n")
 	r.commit("all of it, and more")
@@ -194,7 +195,7 @@ func TestWIPDeletionsAndMovesAreChanges(t *testing.T) {
 	r.snapshot()
 	r.write("app/c", "more\n")
 	r.commit("another change")
-	r.want(false, notContained)
+	r.want(false, notMergeable)
 	r.git("rm", "-q", "app/b")
 	r.commit("deleted here too")
 	r.want(true, "")
@@ -204,7 +205,93 @@ func TestWIPDeletionsAndMovesAreChanges(t *testing.T) {
 	r.branchWork()
 	r.git("mv", "app/a", "moved")
 	r.commit("move")
-	r.want(false, "merge conflict")
+	r.want(false, notMergeable)
+
+	// The same with the snapshot's own move out of the stack, to a name git quotes.
+	r = newWIPRepo(t)
+	r.git("checkout", "-q", "-b", "work")
+	r.git("mv", "app/a", "möved")
+	r.commit("move")
+	r.snapshot()
+	r.git("merge", "-q", "--ff-only", "work")
+	r.git("revert", "--no-edit", "HEAD")
+	r.want(false, notMergeable)
+}
+
+func TestWIPIgnoresConflictsOutsideTheStack(t *testing.T) {
+	r := newWIPRepo(t)
+	r.git("checkout", "-q", "-b", "work")
+	r.write("app/a", changed)
+	r.write("other", "work\n")
+	r.snapshot()
+	r.write("app/a", changedLater)
+	r.write("other", "main\n")
+	r.commit("land the stack's part")
+	r.want(true, "")
+}
+
+func TestWIPIncludesTheConfig(t *testing.T) {
+	r := newWIPRepo(t)
+	r.write("yuba.yml", "a: 1\n")
+	r.applied = r.commit("config")
+	r.git("checkout", "-q", "-b", "work")
+	r.write("yuba.yml", "a: 2\n")
+	r.commit("config work")
+	r.write("app/a", changed)
+	r.snapshot()
+	r.write("app/a", changed)
+	r.write("app/b", "two\n")
+	r.commit("without the config")
+	r.want(false, "yuba.yml")
+
+	r.git("reset", "-q", "--hard", r.applied)
+	r.git("merge", "-q", "--ff-only", "work")
+	r.git("revert", "--no-edit", "HEAD")
+	r.write("app/a", changed)
+	r.commit("the config was taken back")
+	r.want(false, "yuba.yml")
+}
+
+func TestWIPNeedsRegularTextFiles(t *testing.T) {
+	r := newWIPRepo(t)
+	r.write("app/bin", "a\x00\n1\n2\n3\n4\n5\n")
+	r.applied = r.commit("binary")
+	r.git("checkout", "-q", "-b", "work")
+	r.write("app/bin", "b\x00\n1\n2\n3\n4\n5\n")
+	r.snapshot()
+	r.write("app/bin", "b\x00\n1\n2\n3\n4\n6\n")
+	r.commit("landed, then changed again")
+	r.want(false, "binary")
+	r.write("app/bin", "b\x00\n1\n2\n3\n4\n5\n")
+	r.write("app/b", "two\n")
+	r.commit("the same binary")
+	r.want(true, "")
+
+	r = newWIPRepo(t)
+	r.git("checkout", "-q", "-b", "work")
+	r.write("app/a", changed)
+	if err := os.Chmod(filepath.Join(r.dir, "app/a"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	r.snapshot()
+	r.write("app/a", changed)
+	r.write("app/b", "two\n")
+	r.commit("the content without the mode")
+	r.want(false, notMergeable)
+
+	// What a link points to may be outside the stack, and changed.
+	r = newWIPRepo(t)
+	if err := os.Symlink("../other", filepath.Join(r.dir, "app/link")); err != nil {
+		t.Fatal(err)
+	}
+	r.applied = r.commit("link")
+	r.git("checkout", "-q", "-b", "work")
+	r.write("app/a", changed)
+	r.write("other", "work\n")
+	r.snapshot()
+	r.write("app/a", changed)
+	r.commit("without the link's target")
+	r.want(false, "cannot be compared")
 }
 
 func TestWIPIgnoresMergeAttributes(t *testing.T) {

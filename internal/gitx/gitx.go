@@ -22,6 +22,12 @@ func Open(dir string) *Repo {
 }
 
 func (r *Repo) run(ctx context.Context, extraEnv []string, args ...string) (string, error) {
+	out, err := r.output(ctx, extraEnv, args...)
+	return strings.TrimSpace(string(out)), err
+}
+
+// output returns stdout byte for byte.
+func (r *Repo) output(ctx context.Context, extraEnv []string, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir = r.Dir
 	if len(extraEnv) > 0 {
@@ -31,9 +37,9 @@ func (r *Repo) run(ctx context.Context, extraEnv []string, args ...string) (stri
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		return "", fmt.Errorf("git %s: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(stderr.String()))
+		return nil, fmt.Errorf("git %s: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(stderr.String()))
 	}
-	return strings.TrimSpace(stdout.String()), nil
+	return stdout.Bytes(), nil
 }
 
 func (r *Repo) HeadSHA(ctx context.Context) (string, error) {
@@ -130,19 +136,36 @@ func (r *Repo) noHistory(ctx context.Context, err error) error {
 	return err
 }
 
-// ErrMergeConflict means two revisions change the same content differently.
-var ErrMergeConflict = errors.New("merge conflict")
-
-// MergeTree merges ours and theirs into a tree object, without a worktree.
-// Renames and merge attributes are off: they can drop a change without a conflict.
-func (r *Repo) MergeTree(ctx context.Context, base, ours, theirs string) (string, error) {
-	const emptyTree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
-	out, err := r.run(ctx, nil, "--attr-source="+emptyTree, "merge-tree", "--write-tree", "-X", "no-renames", "--merge-base="+base, ours, theirs)
-	var exit *exec.ExitError
-	if errors.As(err, &exit) && exit.ExitCode() == 1 {
-		return "", ErrMergeConflict
+// MergeAddsNothing reports whether ours already has every change from base to
+// theirs. The arguments are blob IDs. Binary files and conflicts are errors.
+func (r *Repo) MergeAddsNothing(ctx context.Context, ours, base, theirs string) (bool, error) {
+	dir, err := os.MkdirTemp("", "yuba-merge-*")
+	if err != nil {
+		return false, err
 	}
-	return out, err
+	defer os.RemoveAll(dir)
+	args := []string{"merge-file", "-p"}
+	var content []byte
+	for i, id := range []string{ours, base, theirs} {
+		blob, err := r.output(ctx, nil, "cat-file", "blob", id)
+		if err != nil {
+			return false, err
+		}
+		if i == 0 {
+			content = blob
+		}
+		file := filepath.Join(dir, fmt.Sprint(i))
+		if err := os.WriteFile(file, blob, 0o600); err != nil {
+			return false, err
+		}
+		args = append(args, file)
+	}
+	merged, err := r.output(ctx, nil, args...)
+	var exit *exec.ExitError
+	if errors.As(err, &exit) && exit.ExitCode() < 128 {
+		return false, errors.New("merge conflict") // The exit code counts them.
+	}
+	return bytes.Equal(merged, content), err
 }
 
 func (r *Repo) RemoteHasCommit(ctx context.Context, remote, sha string) bool {
@@ -332,36 +355,60 @@ func (r *Repo) WithDetachedWorktree(ctx context.Context, rev string, fn func(wtD
 	return fn(tmpDir)
 }
 
+// TreeEntry is a tracked file: its mode, object ID and byte-exact path.
+type TreeEntry struct {
+	Mode, Type, ID, Path string
+}
+
+// Regular reports whether the entry is a plain or executable file.
+func (e TreeEntry) Regular() bool { return e.Mode == "100644" || e.Mode == "100755" }
+
+func (e TreeEntry) symlink() bool { return e.Mode == "120000" }
+
+// Inputs lists the selected files of rev, and yuba.yml, which every stack depends on.
+func (r *Repo) Inputs(ctx context.Context, rev string, matches func(string) bool) ([]TreeEntry, error) {
+	if rev == "" {
+		return nil, fmt.Errorf("no revision")
+	}
+	raw, err := r.run(ctx, nil, "ls-tree", "-rz", "--full-tree", rev)
+	if err != nil {
+		return nil, err
+	}
+	var entries []TreeEntry
+	for _, line := range strings.Split(raw, "\x00") {
+		if line == "" {
+			continue
+		}
+		header, path, ok := strings.Cut(line, "\t")
+		fields := strings.Fields(header)
+		if !ok || len(fields) != 3 {
+			return nil, fmt.Errorf("invalid git tree entry")
+		}
+		if matches(path) || path == "yuba.yml" || path == "yuba.yaml" {
+			entries = append(entries, TreeEntry{fields[0], fields[1], fields[2], path})
+		}
+	}
+	return entries, nil
+}
+
 // InputDigest binds mode, object id and byte-exact path for each selected
 // tracked entry. NUL framing keeps renames, whitespace and deletes unambiguous.
 func (r *Repo) InputDigest(ctx context.Context, rev string, matches func(string) bool) (string, error) {
-	if rev == "" {
-		return "", fmt.Errorf("no revision")
-	}
-	raw, err := r.run(ctx, nil, "ls-tree", "-rz", "--full-tree", rev)
+	entries, err := r.Inputs(ctx, rev, matches)
 	if err != nil {
 		return "", err
 	}
 	h := sha256.New()
 	found := false
-	for _, entry := range strings.Split(raw, "\x00") {
-		if entry == "" {
-			continue
-		}
-		header, path, ok := strings.Cut(entry, "\t")
-		if !ok {
-			return "", fmt.Errorf("invalid git tree entry")
-		}
-		if matches(path) {
+	for _, e := range entries {
+		if matches(e.Path) {
 			// A symlink to another input cannot prove equality of its target.
-			if strings.HasPrefix(header, "120000 ") {
+			if e.symlink() {
 				return "", nil
 			}
 			found = true
-		} else if path != "yuba.yml" && path != "yuba.yaml" {
-			continue
 		}
-		fmt.Fprintf(h, "%s\x00", entry)
+		fmt.Fprintf(h, "%s %s %s\t%s\x00", e.Mode, e.Type, e.ID, e.Path)
 	}
 	if !found {
 		return "", nil

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -785,12 +786,12 @@ func (o *Orchestrator) WIPResolvedOnMainline(ctx context.Context, stack string, 
 	return true, ""
 }
 
-// wipContained compares content: merging the snapshot into a revision that has
-// all of its changes changes nothing. The merge starts from before the snapshot
-// could land. From a landed commit there would be nothing left to merge, and a
-// change that was reverted would look resolved. The fork point is before a landing
-// by merge commit. After a fast-forward it is not, but then the stack changed since
-// its last mainline apply, and the merge starts from there.
+// wipContained compares content, file by file: merging the snapshot's change into
+// a revision that has it changes nothing. The change is counted from before the
+// snapshot could land. From a landed commit there would be nothing left to look
+// for, and a change that was reverted would look resolved. The fork point is before
+// a landing by merge commit. After a fast-forward it is not, but then the stack
+// changed since its last mainline apply, and the change is counted from there.
 func (o *Orchestrator) wipContained(ctx context.Context, stack string, ledgerHead *ledger.Head, main, head string) error {
 	wip := ledgerHead.WIP
 	if ledgerHead.LastMainlineSHA == "" {
@@ -807,35 +808,83 @@ func (o *Orchestrator) wipContained(ctx context.Context, stack string, ledgerHea
 	if err != nil {
 		return fmt.Errorf("cannot find where the snapshot left mainline: %w", err)
 	}
-	base := fork
-	files, err := o.Repo.DiffFilesBetween(ctx, applied, fork)
+	base, err := o.inputs(ctx, stack, fork)
 	if err != nil {
 		return err
 	}
-	if slices.ContainsFunc(files, o.inputOf(stack)) {
-		base = applied
+	atApply, err := o.inputs(ctx, stack, applied)
+	if err != nil {
+		return err
 	}
-	snapshot := o.digest(ctx, stack, wip.SnapshotSHA)
-	if snapshot == "" {
+	if !maps.Equal(base, atApply) {
+		base = atApply
+	}
+	snapshot, err := o.inputs(ctx, stack, wip.SnapshotSHA)
+	if err != nil {
+		return err
+	}
+	changed := map[string]bool{}
+	for _, side := range []map[string]gitx.TreeEntry{base, snapshot} {
+		for path := range side {
+			if base[path] != snapshot[path] {
+				changed[path] = true
+			}
+		}
+	}
+	if len(changed) == 0 {
+		return errors.New("the snapshot changes nothing that could be looked for")
+	}
+	// An empty digest means that equal files do not prove an equal stack.
+	if o.digest(ctx, stack, wip.SnapshotSHA) == "" {
 		return errors.New("the snapshot's inputs cannot be compared")
-	}
-	if o.digest(ctx, stack, base) == snapshot {
-		return fmt.Errorf("the snapshot changes nothing since %s that could be looked for", shortSHA(base))
 	}
 	revs := []string{main}
 	if head != main {
 		revs = append(revs, head)
 	}
 	for _, rev := range revs {
-		merged, err := o.Repo.MergeTree(ctx, base, rev, wip.SnapshotSHA)
-		if err != nil {
-			return fmt.Errorf("cannot merge the snapshot into %s: %w", shortSHA(rev), err)
+		if o.digest(ctx, stack, rev) == "" {
+			return fmt.Errorf("the inputs of %s cannot be compared", shortSHA(rev))
 		}
-		if !o.equivalent(ctx, stack, o.digest(ctx, stack, rev), merged, merged) {
-			return fmt.Errorf("%s does not contain all of the snapshot", shortSHA(rev))
+		current, err := o.inputs(ctx, stack, rev)
+		if err != nil {
+			return err
+		}
+		for _, path := range slices.Sorted(maps.Keys(changed)) {
+			if err := o.landed(ctx, current[path], base[path], snapshot[path]); err != nil {
+				return fmt.Errorf("%s in %s: %w", path, shortSHA(rev), err)
+			}
 		}
 	}
 	return nil
+}
+
+// landed returns nil when current has the change from base to snapshot. An entry
+// without a mode is a file that does not exist.
+func (o *Orchestrator) landed(ctx context.Context, current, base, snapshot gitx.TreeEntry) error {
+	if current == snapshot {
+		return nil
+	}
+	if !current.Regular() || !base.Regular() || !snapshot.Regular() || current.Mode != snapshot.Mode {
+		return errors.New("differs from the snapshot and cannot be merged")
+	}
+	nothing, err := o.Repo.MergeAddsNothing(ctx, current.ID, base.ID, snapshot.ID)
+	if err == nil && !nothing {
+		err = errors.New("does not contain the snapshot's change")
+	}
+	return err
+}
+
+func (o *Orchestrator) inputs(ctx context.Context, stack, rev string) (map[string]gitx.TreeEntry, error) {
+	entries, err := o.Repo.Inputs(ctx, rev, o.inputOf(stack))
+	if err != nil {
+		return nil, err
+	}
+	byPath := make(map[string]gitx.TreeEntry, len(entries))
+	for _, e := range entries {
+		byPath[e.Path] = e
+	}
+	return byPath, nil
 }
 
 // wipMatches reports whether both revisions are exactly the snapshot.
