@@ -7,11 +7,7 @@ default:
 
 stages:
   - check
-  - test
   - build
-
-variables:
-  GOTOOLCHAIN: "auto"
 
 include:
   - project: so/ci-templates
@@ -21,40 +17,22 @@ include:
       mode: mr-default-tag
   - project: so/ci-templates
     ref: e6ffcce434709bd6f619cc08ef84277aed63bcb0
+    file: /templates-v2/go-workspace/template.yml
+    inputs:
+      module_sha: e6ffcce434709bd6f619cc08ef84277aed63bcb0
+      job_name: go-workspace
+      stage: check
+      package: "./cmd/yuba"
+      binary: "yuba"
+      platforms: "linux/amd64,linux/arm64,darwin/arm64"
+  - project: so/ci-templates
+    ref: e6ffcce434709bd6f619cc08ef84277aed63bcb0
     file: /templates-v2/nix-build/template.yml
     inputs:
       module_sha: e6ffcce434709bd6f619cc08ef84277aed63bcb0
       job_name: nix-build
       stage: build
       command: "nix build --no-link --print-out-paths"
-
-go-vet:
-  stage: check
-  image: golang:1.27-bookworm@sha256:d4287285014a0f2664e06158c254c19ac707abbdc2120e66cf6a5b6b6d29ed8f
-  script:
-    - go vet ./...
-    - |
-      unformatted="$(gofmt -l .)"
-      if [ -n "$unformatted" ]; then
-        echo "Unformatted Go files:"
-        echo "$unformatted"
-        exit 1
-      fi
-
-go-test:
-  stage: test
-  image: golang:1.27-bookworm@sha256:d4287285014a0f2664e06158c254c19ac707abbdc2120e66cf6a5b6b6d29ed8f
-  script:
-    - go test -race -v ./...
-
-go-cross-build:
-  stage: build
-  image: golang:1.27-bookworm@sha256:d4287285014a0f2664e06158c254c19ac707abbdc2120e66cf6a5b6b6d29ed8f
-  script:
-    - CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o /tmp/yuba-linux-amd64 ./cmd/yuba
-    - CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -o /tmp/yuba-linux-arm64 ./cmd/yuba
-    - CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -o /tmp/yuba-darwin-arm64 ./cmd/yuba
-    - ls -lh /tmp/yuba-*
 
 nix-build:
   variables:
