@@ -14,11 +14,16 @@ variables:
   GOTOOLCHAIN: "auto"
 
 include:
-  - component: $CI_SERVER_FQDN/so/ci-templates/workflow@1
+  - project: so/ci-templates
+    ref: b349b6a6fb975439c3f956696761263b0dc0643e
+    file: /templates-v2/workflow/template.yml
     inputs:
       mode: mr-default-tag
-  - component: $CI_SERVER_FQDN/so/ci-templates/nix-job@1
+  - project: so/ci-templates
+    ref: b349b6a6fb975439c3f956696761263b0dc0643e
+    file: /templates-v2/nix-build/template.yml
     inputs:
+      module_sha: b349b6a6fb975439c3f956696761263b0dc0643e
       job_name: nix-build
       stage: build
       command: "nix build --no-link --print-out-paths"
