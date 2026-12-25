@@ -742,14 +742,18 @@ func (o *Orchestrator) digest(ctx context.Context, stack, rev string) string {
 	if len(st.Inputs) > 0 || st.Engine != "tofu" || st.Dir == "" {
 		return ""
 	}
-	dir := strings.Trim(filepath.ToSlash(filepath.Clean(st.Dir)), "/")
-	hash, err := o.Repo.InputDigest(ctx, rev, func(path string) bool {
-		return o.Cfg.StackMatchesFile(stack, path) || dir == "." || strings.HasPrefix(path, dir+"/")
-	})
+	hash, err := o.Repo.InputDigest(ctx, rev, o.inputOf(stack))
 	if err != nil {
 		return ""
 	}
 	return hash
+}
+
+func (o *Orchestrator) inputOf(stack string) func(path string) bool {
+	dir := strings.Trim(filepath.ToSlash(filepath.Clean(o.Cfg.Stacks[stack].Dir)), "/")
+	return func(path string) bool {
+		return o.Cfg.StackMatchesFile(stack, path) || dir == "." || strings.HasPrefix(path, dir+"/")
+	}
 }
 
 func (o *Orchestrator) equivalent(ctx context.Context, name, digest, main, head string) bool {
@@ -759,11 +763,83 @@ func (o *Orchestrator) equivalent(ctx context.Context, name, digest, main, head 
 	return o.digest(ctx, name, main) == digest && (head == main || o.digest(ctx, name, head) == digest)
 }
 
-// WIPResolvedOnMainline reports whether the recorded snapshot landed on both revisions.
-func (o *Orchestrator) WIPResolvedOnMainline(ctx context.Context, stack string, wip *ledger.WIPLease, main, head string) bool {
-	if wip == nil || main == "" || len(o.Cfg.Stacks[stack].Inputs) > 0 {
-		return false
+// WIPResolvedOnMainline reports whether both revisions contain the content of the
+// lease's snapshot. Otherwise it says why not.
+func (o *Orchestrator) WIPResolvedOnMainline(ctx context.Context, stack string, ledgerHead *ledger.Head, main, head string) (bool, string) {
+	wip := ledgerHead.WIP
+	if wip == nil {
+		return false, ""
 	}
+	if main == "" {
+		return false, "mainline is unknown"
+	}
+	if len(o.Cfg.Stacks[stack].Inputs) > 0 {
+		return false, "the stack has inputs from other repositories"
+	}
+	if o.wipMatches(ctx, stack, wip, main, head) {
+		return true, ""
+	}
+	if err := o.wipContained(ctx, stack, ledgerHead, main, head); err != nil {
+		return false, err.Error()
+	}
+	return true, ""
+}
+
+// wipContained compares content: merging the snapshot into a revision that has
+// all of its changes changes nothing. The merge starts from before the snapshot
+// could land. From a landed commit there would be nothing left to merge, and a
+// change that was reverted would look resolved. The fork point is before a landing
+// by merge commit. After a fast-forward it is not, but then the stack changed since
+// its last mainline apply, and the merge starts from there.
+func (o *Orchestrator) wipContained(ctx context.Context, stack string, ledgerHead *ledger.Head, main, head string) error {
+	wip := ledgerHead.WIP
+	if ledgerHead.LastMainlineSHA == "" {
+		return errors.New("no mainline apply is recorded to compare from")
+	}
+	if err := o.Repo.EnsureCommit(ctx, o.Cfg.Git.Remote, wip.SnapshotRef, wip.SnapshotSHA); err != nil {
+		return fmt.Errorf("cannot read the snapshot: %w", err)
+	}
+	fork, err := o.Repo.ForkPoint(ctx, main, wip.SnapshotSHA)
+	if err != nil {
+		return fmt.Errorf("cannot find where the snapshot left mainline: %w", err)
+	}
+	applied, err := o.Repo.MergeBase(ctx, fork, ledgerHead.LastMainlineSHA)
+	if err != nil {
+		return fmt.Errorf("cannot find where the snapshot left mainline: %w", err)
+	}
+	base := fork
+	files, err := o.Repo.DiffFilesBetween(ctx, applied, fork)
+	if err != nil {
+		return err
+	}
+	if slices.ContainsFunc(files, o.inputOf(stack)) {
+		base = applied
+	}
+	snapshot := o.digest(ctx, stack, wip.SnapshotSHA)
+	if snapshot == "" {
+		return errors.New("the snapshot's inputs cannot be compared")
+	}
+	if o.digest(ctx, stack, base) == snapshot {
+		return fmt.Errorf("the snapshot changes nothing since %s that could be looked for", shortSHA(base))
+	}
+	revs := []string{main}
+	if head != main {
+		revs = append(revs, head)
+	}
+	for _, rev := range revs {
+		merged, err := o.Repo.MergeTree(ctx, base, rev, wip.SnapshotSHA)
+		if err != nil {
+			return fmt.Errorf("cannot merge the snapshot into %s: %w", shortSHA(rev), err)
+		}
+		if !o.equivalent(ctx, stack, o.digest(ctx, stack, rev), merged, merged) {
+			return fmt.Errorf("%s does not contain all of the snapshot", shortSHA(rev))
+		}
+	}
+	return nil
+}
+
+// wipMatches reports whether both revisions are exactly the snapshot.
+func (o *Orchestrator) wipMatches(ctx context.Context, stack string, wip *ledger.WIPLease, main, head string) bool {
 	if wip.InputDigest != "" {
 		return o.equivalent(ctx, stack, wip.InputDigest, main, head)
 	}
@@ -800,7 +876,8 @@ func (o *Orchestrator) validateStackGuards(
 	opts Options,
 ) (bool, error) {
 	wipAutoCleared := false
-	if o.WIPResolvedOnMainline(ctx, stackName, head.WIP, mainlineSHA, headSHA) {
+	resolved, unresolved := o.WIPResolvedOnMainline(ctx, stackName, head, mainlineSHA, headSHA)
+	if resolved {
 		head.WIP = nil
 		wipAutoCleared = true
 	}
@@ -823,14 +900,15 @@ func (o *Orchestrator) validateStackGuards(
 	// 2. WIP lease collision check (expired WIP escalates to ErrWIPExpired -> exit 1; never auto-cleared).
 	if head.WIP != nil && !sameWorktree(head.WIP.Holder, actor) && !opts.TakeWIP {
 		current(ctx).set("reason", "wip_lease")
+		current(ctx).set("wip_unresolved", unresolved)
 		age := now.Sub(head.WIP.Since).Round(time.Second)
 		if head.WIP.IsExpired(now) {
-			return false, fmt.Errorf("%w (%w): WIP lease on %s held by %s/%s expired (age %s, ref %s); merge it to %s, run `yuba wip renew %s`, or `yuba wip drop %s`",
-				ErrWIPExpired, ErrWIPBlocked, stackName, head.WIP.Holder.Host, head.WIP.Holder.Worktree, age, head.WIP.SnapshotRef, o.Cfg.Git.Mainline, stackName, stackName)
+			return false, fmt.Errorf("%w (%w): WIP lease on %s held by %s/%s expired (age %s, ref %s): %s; merge it to %s, run `yuba wip renew %s`, or `yuba wip drop %s`",
+				ErrWIPExpired, ErrWIPBlocked, stackName, head.WIP.Holder.Host, head.WIP.Holder.Worktree, age, head.WIP.SnapshotRef, unresolved, o.Cfg.Git.Mainline, stackName, stackName)
 		}
 		if actor.Kind == "ci" || opts.DeferWIP {
-			return false, fmt.Errorf("%w (%w): active WIP lease on %s held by %s/%s (age %s, ref %s); merge to %s to converge",
-				ErrWIPDeferred, ErrWIPBlocked, stackName, head.WIP.Holder.Host, head.WIP.Holder.Worktree, age, head.WIP.SnapshotRef, o.Cfg.Git.Mainline)
+			return false, fmt.Errorf("%w (%w): active WIP lease on %s held by %s/%s (age %s, ref %s): %s; merge to %s to converge",
+				ErrWIPDeferred, ErrWIPBlocked, stackName, head.WIP.Holder.Host, head.WIP.Holder.Worktree, age, head.WIP.SnapshotRef, unresolved, o.Cfg.Git.Mainline)
 		}
 		return false, fmt.Errorf("%w (%w): active WIP lease held by %s/%s (since %s, ref %s).\n  Run `yuba resume %s`, `yuba wip drop %s`, or `--take`",
 			ErrWIPDeferred, ErrWIPBlocked, head.WIP.Holder.Host, head.WIP.Holder.Worktree, head.WIP.Since.Format(time.RFC3339), head.WIP.SnapshotRef, stackName, stackName)
@@ -873,7 +951,11 @@ func (o *Orchestrator) validateStackGuards(
 			if depHead.Intent != nil {
 				return false, fmt.Errorf("%w on upstream %s", execution.ErrInterrupted, dep)
 			}
-			depWIPActive := depHead.WIP != nil && !sameWorktree(depHead.WIP.Holder, actor) && !o.WIPResolvedOnMainline(ctx, dep, depHead.WIP, mainlineSHA, headSHA)
+			depWIPActive := depHead.WIP != nil && !sameWorktree(depHead.WIP.Holder, actor)
+			if depWIPActive {
+				resolved, _ := o.WIPResolvedOnMainline(ctx, dep, depHead, mainlineSHA, headSHA)
+				depWIPActive = !resolved
+			}
 			depUnmerged := false
 			if !depWIPActive && depHead.LastAppliedSHA != "" && depHead.LastAppliedSHA != depHead.LastMainlineSHA {
 				sameOwner := depHead.LastAppliedBy != nil && sameWorktree(*depHead.LastAppliedBy, actor)

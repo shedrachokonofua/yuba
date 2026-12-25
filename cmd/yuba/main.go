@@ -358,7 +358,7 @@ stacks:
 					} else if herr != nil {
 						return herr
 					}
-					landed[name] = checker.WIPResolvedOnMainline(cmd.Context(), name, head.WIP, mainlineSHA, headSHA)
+					landed[name], _ = checker.WIPResolvedOnMainline(cmd.Context(), name, head, mainlineSHA, headSHA)
 					heads[name] = head
 				}
 

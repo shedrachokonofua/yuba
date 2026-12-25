@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -75,6 +76,73 @@ func (r *Repo) IsAncestor(ctx context.Context, ancestor, descendant string) (boo
 		return false, nil
 	}
 	return false, fmt.Errorf("git merge-base --is-ancestor %s %s: %w", ancestor, descendant, err)
+}
+
+// EnsureCommit makes sha available, fetching ref when it is missing: a clone
+// brings no hidden refs. It creates no local ref.
+func (r *Repo) EnsureCommit(ctx context.Context, remote, ref, sha string) error {
+	if sha == "" {
+		return fmt.Errorf("no commit recorded")
+	}
+	if _, err := r.run(ctx, nil, "cat-file", "-e", sha+"^{commit}"); err == nil {
+		return nil
+	}
+	if ref == "" {
+		return fmt.Errorf("commit %s is missing and has no ref", sha)
+	}
+	if _, err := r.run(ctx, nil, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", remote, ref); err != nil {
+		return err
+	}
+	_, err := r.run(ctx, nil, "cat-file", "-e", sha+"^{commit}")
+	return err
+}
+
+// ForkPoint returns the newest commit on mainline's first-parent line that rev
+// contains. Unlike the merge base, it does not move when a merge commit lands rev.
+func (r *Repo) ForkPoint(ctx context.Context, mainline, rev string) (string, error) {
+	out, err := r.run(ctx, nil, "rev-list", "--first-parent", mainline, "^"+rev)
+	if err != nil {
+		return "", err
+	}
+	if out == "" {
+		return r.run(ctx, nil, "rev-parse", mainline+"^{commit}")
+	}
+	newer := strings.Split(out, "\n")
+	fork, err := r.run(ctx, nil, "rev-parse", "--verify", newer[len(newer)-1]+"^1")
+	if err != nil {
+		return "", r.noHistory(ctx, err)
+	}
+	return fork, nil
+}
+
+func (r *Repo) MergeBase(ctx context.Context, a, b string) (string, error) {
+	out, err := r.run(ctx, nil, "merge-base", a, b)
+	if err != nil {
+		return "", r.noHistory(ctx, err)
+	}
+	return out, nil
+}
+
+func (r *Repo) noHistory(ctx context.Context, err error) error {
+	if out, e := r.run(ctx, nil, "rev-parse", "--is-shallow-repository"); e == nil && out == "true" {
+		return fmt.Errorf("this clone is shallow and has no common commit; fetch the full history: %w", err)
+	}
+	return err
+}
+
+// ErrMergeConflict means two revisions change the same content differently.
+var ErrMergeConflict = errors.New("merge conflict")
+
+// MergeTree merges ours and theirs into a tree object, without a worktree.
+// Renames and merge attributes are off: they can drop a change without a conflict.
+func (r *Repo) MergeTree(ctx context.Context, base, ours, theirs string) (string, error) {
+	const emptyTree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+	out, err := r.run(ctx, nil, "--attr-source="+emptyTree, "merge-tree", "--write-tree", "-X", "no-renames", "--merge-base="+base, ours, theirs)
+	var exit *exec.ExitError
+	if errors.As(err, &exit) && exit.ExitCode() == 1 {
+		return "", ErrMergeConflict
+	}
+	return out, err
 }
 
 func (r *Repo) RemoteHasCommit(ctx context.Context, remote, sha string) bool {

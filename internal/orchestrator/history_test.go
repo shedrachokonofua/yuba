@@ -53,15 +53,18 @@ func TestWIPDigestBindsStackAndWatchedInputs(t *testing.T) {
 	base := commit("inputs", "v1")
 	gitCmd(t, dir, "checkout", "-b", "work")
 	snap := commit("app/main.tf", "applied")
-	w := &ledger.WIPLease{BaseSHA: base, InputDigest: o.digest(ctx, "app", snap)}
+	resolved := func(main, head string) bool {
+		ok, _ := o.WIPResolvedOnMainline(ctx, "app", &ledger.Head{WIP: &ledger.WIPLease{BaseSHA: base, InputDigest: o.digest(ctx, "app", snap)}}, main, head)
+		return ok
+	}
 	gitCmd(t, dir, "checkout", "main")
 	other := commit("unrelated", "unrelated")
 	landed := commit("app/main.tf", "applied")
-	if !o.WIPResolvedOnMainline(ctx, "app", w, landed, landed) {
+	if !resolved(landed, landed) {
 		t.Fatal("rebased equivalent inputs blocked")
 	}
 	for _, rev := range []string{other, commit("inputs", "v2"), commit("app/main.tf", "changed")} {
-		if o.WIPResolvedOnMainline(ctx, "app", w, landed, rev) || o.WIPResolvedOnMainline(ctx, "app", w, rev, landed) {
+		if resolved(landed, rev) || resolved(rev, landed) {
 			t.Fatal("divergent input accepted")
 		}
 	}

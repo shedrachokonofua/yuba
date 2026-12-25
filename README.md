@@ -179,7 +179,7 @@ s3://<bucket>/<prefix>/<repo_id>/<stack>/
 - **Mainline apply:** Clean tree whose `HEAD` is pushed and contains `origin/main`. Updates `last_mainline_sha` and clears any WIP lease you held.
 - **Auto-WIP:** If your working tree is dirty or unpushed, `yuba apply` automatically claims a visible WIP lease (with owner, worktree, age, and TTL), snapshots your exact tracked + untracked-non-ignored tree via a temporary `GIT_INDEX_FILE` (never mutating your git index or `HEAD`), runs your configured secret scanner (`gitleaks`, heuristic) on the diff, and pushes the snapshot to a hidden ref (`refs/yuba/wip/<stack>`).
   - **Invariant:** the snapshot tree pushed to `refs/yuba/wip/<stack>` is the **exact** tree bundled for execution and restored by `yuba resume`.
-  - **Auto-clear:** once `main`'s tree for the stack's paths matches the WIP snapshot, the lease clears automatically so CI is never wedged.
+  - **Auto-clear:** once `main` contains everything the WIP snapshot changed in the stack's paths, the lease clears automatically, also when other changes to the stack landed meanwhile. A conflict, a reverted change or missing history (a shallow clone) keeps the lease, and the error says which.
   - **`last_mainline_sha` is tracked separately from WIP**, so an active WIP lease on one machine never permanently wedges ancestry checks for everyone else.
 
 ### Gate Modes: `patch` vs. `reconcile`
