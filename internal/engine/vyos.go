@@ -80,7 +80,7 @@ var vyosPath = regexp.MustCompile(`^(set|delete) [a-z][a-z0-9-]*( [A-Za-z0-9_.:/
 func (v *VyOSAdapter) preview(ctx context.Context, st config.StackConfig, dir string, env map[string]string, tracker *ProcessTracker) (vyosTxn, vyosCompare, *PlanArtifact, error) {
 	var cmp vyosCompare
 	if err := st.VyOS.Validate(); err != nil {
-		return nil, cmp, nil, err
+		return nil, cmp, nil, fmt.Errorf("%w: %w", ErrPreflightBlocked, err)
 	}
 	var rendered bytes.Buffer
 	if err := vyosCommand(ctx, dir, env, st.VyOS.Render, &rendered, tracker); err != nil {
@@ -163,7 +163,7 @@ func (v *VyOSAdapter) Apply(ctx context.Context, st config.StackConfig, art *Pla
 	}
 	defer tx.Close()
 	if live.SHA256 != art.SHA256 || !bytes.Equal(live.Data, art.Data) {
-		return res, errors.New("vyos baseline or candidate moved since review")
+		return res, fmt.Errorf("vyos baseline or candidate moved since review: %w", ErrPreflightBlocked)
 	}
 	record := func(phase, outcome string) error {
 		if err := opts.Record(vyosTarget, phase, outcome); err != nil {
@@ -184,18 +184,29 @@ func (v *VyOSAdapter) Apply(ctx context.Context, st config.StackConfig, art *Pla
 		}
 		if err := fn(); err != nil {
 			if mutate {
+				if errors.Is(err, ErrPreflightBlocked) {
+					return errors.Join(err, record(phase, "failed"))
+				}
 				return fmt.Errorf("vyos %s: %w: %w", phase, ErrOutcomeUnknown, err)
 			}
 			return errors.Join(err, record(phase, "failed"))
 		}
 		return record(phase, "succeeded")
 	}
-	res.FailedAddrs = []string{vyosTarget}
 	changed := len(cmp.Diff) != 0
 	if changed {
-		if err := step("commit_confirm", true, func() error { return tx.Step("commit") }); err != nil {
+		if err := step("preflight", false, func() error { return tx.Step("preflight") }); err != nil {
 			return res, err
 		}
+		res.FailedAddrs = []string{vyosTarget}
+		if err := step("commit_confirm", true, func() error { return tx.Step("commit") }); err != nil {
+			if errors.Is(err, ErrPreflightBlocked) {
+				res.FailedAddrs = nil
+			}
+			return res, err
+		}
+	} else {
+		res.FailedAddrs = []string{vyosTarget}
 	}
 	// No-op applies still require both positive external checks and readback.
 	if err := step("ssh_ca", false, func() error {

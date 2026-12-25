@@ -473,6 +473,8 @@ func FailureReason(err error) string {
 		return "outcome_unknown"
 	case errors.Is(err, ErrUnverifiedHost):
 		return "upstream_unverified"
+	case errors.Is(err, ErrPreflightBlocked):
+		return "preflight_blocked"
 	case errors.Is(err, context.Canceled):
 		return "cancelled"
 	case errors.Is(err, context.DeadlineExceeded):

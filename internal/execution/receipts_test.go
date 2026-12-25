@@ -160,3 +160,43 @@ func TestNoopHostStillChecksHealth(t *testing.T) {
 		t.Fatalf("%+v err=%v", s.Record, err)
 	}
 }
+
+func TestPreflightBlockedClearsIntentWithoutDebtOrUnknown(t *testing.T) {
+	store := ledger.NewMemoryStore()
+	if _, err := store.PutHeadCAS(context.Background(), "app", &ledger.Head{
+		Stack: "app", Engine: "vyos", LastConvergedSHA: "old", LastAppliedSHA: "old",
+		LastMainlineSHA: "old", LiveOutputsSHA256: "livehash",
+	}, ""); err != nil {
+		t.Fatal(err)
+	}
+	s := openTest(t, store, "preflight")
+	s.Record.Engine = "vyos"
+	s.Planned(&engine.PlanArtifact{FullRefresh: true, SHA256: "planhash"}, &engine.PlanSummary{Change: 1})
+	if err := s.Begin(ledger.Actor{}); err != nil {
+		t.Fatal(err)
+	}
+	adp := &effect{apply: func(opts engine.ApplyOptions) error {
+		if err := opts.Record("vyos.config", "preflight", "failed"); err != nil {
+			return err
+		}
+		return errors.Join(errors.New("vyos preflight: image_missing"), engine.ErrPreflightBlocked)
+	}}
+	_, err := s.Apply(adp, config.StackConfig{Engine: "vyos"}, nil, engine.ApplyOptions{}, nil)
+	if !errors.Is(err, engine.ErrPreflightBlocked) || errors.Is(err, engine.ErrOutcomeUnknown) {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	h, _, err := store.GetHead(context.Background(), "app")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h.Intent != nil || h.RecoveryDebt != "" || h.LastAttemptedSHA != "" || h.FailedPlanSHA256 != "" || h.LiveOutputsSHA256 != "livehash" || h.ConvergedSHA() != "old" {
+		t.Fatalf("preflight refusal polluted ledger head: %+v", h)
+	}
+	rec, err := store.GetRunRecord(context.Background(), "app", "preflight")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec.Outcome != "deferred" || rec.Reason != "preflight_blocked" {
+		t.Fatalf("unexpected run record: outcome=%q reason=%q", rec.Outcome, rec.Reason)
+	}
+}

@@ -167,6 +167,7 @@ func (o *Orchestrator) RunStacks(ctx context.Context, stackArgs []string, opts O
 		return nil
 	}
 	var deferredWIP, waiting []string
+	var preflightErrs []error
 	opts.declined = map[string]bool{}
 	failedStacks := map[string]error{}
 	var firstHardErr error
@@ -257,6 +258,13 @@ func (o *Orchestrator) RunStacks(ctx context.Context, stackArgs []string, opts O
 				waiting = append(waiting, stName)
 				continue
 			}
+			if errors.Is(err, engine.ErrPreflightBlocked) {
+				wrapped := fmt.Errorf("stack %s: %w", stName, err)
+				fmt.Fprintf(opts.Out, "⚠ %v\n", wrapped)
+				failedStacks[stName] = wrapped
+				preflightErrs = append(preflightErrs, wrapped)
+				continue
+			}
 			if opts.DeferWIP && errors.Is(err, ErrWIPDeferred) && !errors.Is(err, ErrWIPExpired) {
 				fmt.Fprintf(opts.Out, "⚠ stack %s: deferred (--defer-wip): %v\n", stName, err)
 				deferredWIP = append(deferredWIP, stName)
@@ -286,6 +294,7 @@ func (o *Orchestrator) RunStacks(ctx context.Context, stackArgs []string, opts O
 	if len(waiting) > 0 {
 		deferred = append(deferred, fmt.Errorf("%w: %s", ErrUpstreamDeferred, strings.Join(waiting, ", ")))
 	}
+	deferred = append(deferred, preflightErrs...)
 	return errors.Join(deferred...)
 }
 
@@ -427,6 +436,9 @@ func (o *Orchestrator) stackNeedsRun(ctx context.Context, name, headSHA string, 
 		return true, "pending audit", nil
 	}
 	if head.RecoveryDebt != "" {
+		if engine.PausesOnFailure(o.Cfg.Stacks[name].Engine) {
+			return o.pausedRetryNeedsRun(ctx, name, head, headSHA, dirty, dirtyFiles)
+		}
 		return true, fmt.Sprintf("recovery debt: %s", head.RecoveryDebt), nil
 	}
 	if head.WIP != nil {
@@ -483,6 +495,33 @@ func (o *Orchestrator) stackNeedsRun(ctx context.Context, name, headSHA string, 
 		return true, fmt.Sprintf("changed since %s", shortSHA(baseSHA)), nil
 	}
 	return false, fmt.Sprintf("no changes since %s", shortSHA(baseSHA)), nil
+}
+
+// pausedRetryNeedsRun keeps commit-confirm engines paused after a failed apply
+// until a new commit changes the stack's watched files (or an operator runs it
+// explicitly without --changed). When git cannot diff locally, it fails closed.
+func (o *Orchestrator) pausedRetryNeedsRun(ctx context.Context, name string, head *ledger.Head, headSHA string, dirty bool, dirtyFiles []string) (bool, string, error) {
+	attempted := head.LastAttemptedSHA
+	if attempted == "" {
+		return false, fmt.Sprintf("paused after failed apply (%s); run `yuba apply %s` explicitly to retry", head.RecoveryDebt, name), nil
+	}
+	if attempted == headSHA {
+		if dirty && o.Cfg.StackMatchesAny(name, dirtyFiles) {
+			return true, fmt.Sprintf("uncommitted changes since failed apply at %s", shortSHA(headSHA)), nil
+		}
+		return false, fmt.Sprintf("paused after failed apply at %s (%s); run `yuba apply %s` explicitly to retry", shortSHA(attempted), head.RecoveryDebt, name), nil
+	}
+	files, derr := o.Repo.DiffFilesBetween(ctx, attempted, headSHA)
+	if derr != nil {
+		return false, fmt.Sprintf("paused after failed apply at %s (cannot diff %s..%s locally; run `yuba apply %s` explicitly to retry)", shortSHA(attempted), shortSHA(attempted), shortSHA(headSHA), name), nil
+	}
+	if dirty {
+		files = append(files, dirtyFiles...)
+	}
+	if o.Cfg.StackMatchesAny(name, files) {
+		return true, fmt.Sprintf("changed since failed apply at %s", shortSHA(attempted)), nil
+	}
+	return false, fmt.Sprintf("paused after failed apply at %s (no changes since failure; run `yuba apply %s` explicitly to retry)", shortSHA(attempted), name), nil
 }
 
 // waitForLeaseClear polls the stack's S3 lease until it clears or expires, up to waitDur.
@@ -722,7 +761,7 @@ func (o *Orchestrator) runOneStack(ctx context.Context, stackName string, opts O
 			}
 			opts.proof.InputDigest = o.digest(ctx, stackName, rev)
 		}
-		return o.runRemote(ctx, stackName, st, *runnerCfg, runID, actor, headSHA, snap, isWIP, wipRef, opts)
+		return o.runRemote(ctx, stackName, st, *runnerCfg, runID, actor, headSHA, head.FailedPlanSHA256, snap, isWIP, wipRef, opts)
 	}
 
 	var dirtyFiles []string
@@ -733,7 +772,7 @@ func (o *Orchestrator) runOneStack(ctx context.Context, stackName string, opts O
 	}
 
 	// Local execution path (snapshot published under lease after re-validating guards).
-	return o.runLocal(ctx, stackName, st, runID, actor, headSHA, mainlineSHA, dirty, dirtyFiles, isWIP, wipRef, opts)
+	return o.runLocal(ctx, stackName, st, runID, actor, headSHA, mainlineSHA, head.FailedPlanSHA256, dirty, dirtyFiles, isWIP, wipRef, opts)
 }
 
 // External repositories require their own proof. Fall back to ancestry
@@ -1042,6 +1081,7 @@ func (o *Orchestrator) runLocal(
 	runID string,
 	actor ledger.Actor,
 	headSHA, mainlineSHA string,
+	failedPlanSHA string,
 	dirty bool,
 	dirtyFiles []string,
 	isWIP bool,
@@ -1102,6 +1142,7 @@ func (o *Orchestrator) runLocal(
 		} else if herr != nil {
 			return herr
 		}
+		failedPlanSHA = freshHead.FailedPlanSHA256
 		session.Proof.WIPResolved, err = o.validateStackGuards(ctx, stackName, st, freshHead, headSHA, mainlineSHA, actor, opts)
 		if err != nil {
 			return err
@@ -1227,6 +1268,12 @@ func (o *Orchestrator) runLocal(
 		cleanupPlanCreds()
 		return nil
 	}
+	if opts.Changed && engine.PausesOnFailure(st.Engine) && failedPlanSHA != "" && art.SHA256 == failedPlanSHA {
+		cleanupPlanCreds()
+		current(ctx).set("outcome", "skipped")
+		fmt.Fprintf(opts.Out, "⚠ stack %s: skipped — plan %s matches previous failed apply; change config or run `yuba apply %s` explicitly\n", stackName, shortSHA(failedPlanSHA), stackName)
+		return nil
+	}
 	if err := o.migrationHeld(ctx, st, sum, headSHA, actor); err != nil {
 		cleanupPlanCreds()
 		return err
@@ -1317,6 +1364,7 @@ func (o *Orchestrator) runRemote(
 	runID string,
 	actor ledger.Actor,
 	headSHA string,
+	failedPlanSHA string,
 	snap *gitx.SnapshotResult,
 	isWIP bool,
 	wipRef string,
@@ -1403,6 +1451,12 @@ func (o *Orchestrator) runRemote(
 	}
 	if gotSummary == nil || len(gotSummary.Violations) > 0 {
 		return errors.New("remote plan blocked by gate")
+	}
+	if opts.Changed && engine.PausesOnFailure(st.Engine) && failedPlanSHA != "" && gotSummary.Summary.PlanSHA256 == failedPlanSHA {
+		_, cancelErr := client.Cancel(ctx, runID, "graceful")
+		current(ctx).set("outcome", "skipped")
+		fmt.Fprintf(opts.Out, "⚠ stack %s: skipped — plan %s matches previous failed apply; change config or run `yuba apply %s` explicitly\n", stackName, shortSHA(failedPlanSHA), stackName)
+		return cancelErr
 	}
 	if err := o.migrationHeld(ctx, st, gotSummary.Summary, headSHA, actor); err != nil {
 		_, cancelErr := client.Cancel(ctx, runID, "graceful")

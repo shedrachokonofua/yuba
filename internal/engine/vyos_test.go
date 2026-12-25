@@ -119,19 +119,20 @@ func TestVyOSCommitRequiresFreshSSHAndProbeReceipts(t *testing.T) {
 		noOp bool
 		want string
 	}{
-		{"", false, "compare commit trust fresh confirm save readback close"},
+		{"", false, "compare preflight commit trust fresh confirm save readback close"},
 		{"", true, "compare trust fresh readback close"},
-		{"trust", false, "compare commit trust close"},
-		{"fresh", false, "compare commit trust fresh close"},
-		{"probe", false, "compare commit trust fresh close"},
+		{"preflight", false, "compare preflight close"},
+		{"trust", false, "compare preflight commit trust close"},
+		{"fresh", false, "compare preflight commit trust fresh close"},
+		{"probe", false, "compare preflight commit trust fresh close"},
 		{"probe", true, "compare trust fresh close"},
-		{"receipt", false, "compare close"},
-		{"ledger", false, "compare commit close"},
-		{"after-probe", false, "compare commit trust fresh close"},
-		{"commit", false, "compare commit close"},
-		{"confirm", false, "compare commit trust fresh confirm close"},
-		{"save", false, "compare commit trust fresh confirm save close"},
-		{"readback", false, "compare commit trust fresh confirm save readback close"},
+		{"receipt", false, "compare preflight close"},
+		{"ledger", false, "compare preflight commit close"},
+		{"after-probe", false, "compare preflight commit trust fresh close"},
+		{"commit", false, "compare preflight commit close"},
+		{"confirm", false, "compare preflight commit trust fresh confirm close"},
+		{"save", false, "compare preflight commit trust fresh confirm save close"},
+		{"readback", false, "compare preflight commit trust fresh confirm save readback close"},
 	} {
 		t.Run(tc.fail, func(t *testing.T) {
 			v, st, f := vyosFixture(t, tc.noOp)
@@ -174,7 +175,7 @@ func TestVyOSCommitRequiresFreshSSHAndProbeReceipts(t *testing.T) {
 					t.Fatal("probe not executed")
 				}
 			}
-			if tc.fail == "probe" && !tc.noOp && strings.Join(events, " ") != "commit_confirm=unknown commit_confirm=succeeded ssh_ca=succeeded external_probe=failed" {
+			if tc.fail == "probe" && !tc.noOp && strings.Join(events, " ") != "preflight=succeeded commit_confirm=unknown commit_confirm=succeeded ssh_ca=succeeded external_probe=failed" {
 				t.Fatalf("mutation receipt lost: %v", events)
 			}
 		})
@@ -194,10 +195,121 @@ func TestVyOSInvalidSettingsAndTrust(t *testing.T) {
 	}
 	_, st, _ := vyosFixture(t, false)
 	conn := &vyosSSH{}
-	if err := conn.credentials(t.Context(), st.VyOS, t.TempDir(), map[string]string{"YUBA_VYOS_HOST_KEY": ""}); err == nil {
-		t.Fatal("missing host pin accepted")
+	if err := conn.credentials(t.Context(), st.VyOS, t.TempDir(), map[string]string{"YUBA_VYOS_HOST_KEY": ""}); !errors.Is(err, ErrPreflightBlocked) {
+		t.Fatalf("missing host pin must return ErrPreflightBlocked, got: %v", err)
 	}
 }
+
+func TestVyOSPreflightRefusalIsNotUnknown(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		step      string
+		reply     string
+		wantBlock bool
+		wantUnk   bool
+		wantNoUnk bool
+	}{
+		{name: "preflight image_missing", step: "preflight", reply: "image_missing", wantBlock: true, wantNoUnk: true},
+		{name: "preflight rollback_unsafe", step: "preflight", reply: "rollback_unsafe", wantBlock: true, wantNoUnk: true},
+		{name: "preflight stale", step: "preflight", reply: "stale", wantBlock: true, wantNoUnk: true},
+		{name: "commit race image_missing", step: "commit", reply: "image_missing", wantBlock: true},
+		{name: "commit post-write commit_unverified", step: "commit", reply: "commit_unverified", wantUnk: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			v, st, f := vyosFixture(t, false)
+			art, _, err := v.Plan(t.Context(), st, PlanOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.steps = nil
+			errFn := func(op string) error {
+				if op == tc.step {
+					switch tc.reply {
+					case "image_missing", "rollback_unsafe", "stale":
+						return errors.Join(errors.New("vyos "+op+": "+tc.reply), ErrPreflightBlocked)
+					default:
+						return errors.New("vyos " + op + ": " + tc.reply)
+					}
+				}
+				return nil
+			}
+			v.connect = func(context.Context, *config.VyOS, string, map[string]string) (vyosTxn, error) {
+				return &stepErrVyOS{fakeVyOS: f, errFn: errFn}, nil
+			}
+			var events []string
+			res, err := v.Apply(t.Context(), st, art, ApplyOptions{Record: func(_, phase, outcome string) error {
+				events = append(events, phase+"="+outcome)
+				return nil
+			}})
+			if errors.Is(err, ErrPreflightBlocked) != tc.wantBlock || errors.Is(err, ErrOutcomeUnknown) != tc.wantUnk {
+				t.Fatalf("err=%v wantBlock=%v wantUnk=%v", err, tc.wantBlock, tc.wantUnk)
+			}
+			if tc.wantBlock && len(res.FailedAddrs) != 0 {
+				t.Fatalf("preflight refusal marked target failed: %+v", res.FailedAddrs)
+			}
+			if tc.wantNoUnk && strings.Contains(strings.Join(events, " "), "unknown") {
+				t.Fatalf("preflight refusal recorded unknown receipt: %v", events)
+			}
+			if tc.wantBlock && strings.Contains(strings.Join(f.steps, " "), "confirm") {
+				t.Fatalf("preflight refusal proceeded past commit: %v", f.steps)
+			}
+		})
+	}
+}
+
+type stepErrVyOS struct {
+	*fakeVyOS
+	errFn func(string) error
+}
+
+func (s *stepErrVyOS) Step(step string) error {
+	s.steps = append(s.steps, step)
+	return s.errFn(step)
+}
+
+func TestVyOSExchangeClassifiesPreflightVsUnknown(t *testing.T) {
+	for _, tc := range []struct {
+		op, reply string
+		wantBlock bool
+	}{
+		{"compare", "unsaved", true},
+		{"compare", "pending", true},
+		{"compare", "locked", true},
+		{"compare", "missing_required", true},
+		{"compare", "trust_missing", true},
+		{"compare", "stale", true},
+		{"compare", "native_load", true},
+		{"compare", "native_compare", true},
+		{"preflight", "image_missing", true},
+		{"preflight", "rollback_unsafe", true},
+		{"preflight", "stale", true},
+		{"commit", "image_missing", true},
+		{"commit", "rollback_unsafe", true},
+		{"commit", "stale", true},
+		{"commit", "commit_unverified", false},
+		{"confirm", "stale", false},
+		{"save", "stale", false},
+		{"commit", "failure", false},
+	} {
+		t.Run(tc.op+"_"+tc.reply, func(t *testing.T) {
+			var buf strings.Builder
+			_ = json.NewEncoder(&buf).Encode(map[string]any{"step": tc.reply})
+			var discard strings.Builder
+			v := &vyosSSH{
+				input:  nopWriteCloser{&discard},
+				output: json.NewDecoder(strings.NewReader(buf.String())),
+			}
+			_, err := v.exchange(tc.op, tc.op)
+			if err == nil || errors.Is(err, ErrPreflightBlocked) != tc.wantBlock {
+				t.Fatalf("op=%s reply=%s err=%v wantBlock=%v", tc.op, tc.reply, err, tc.wantBlock)
+			}
+		})
+	}
+}
+
+type nopWriteCloser struct{ *strings.Builder }
+
+func (nopWriteCloser) Close() error { return nil }
 
 func TestVyOSMissingImageAndContainerFailure(t *testing.T) {
 	v, st, f := vyosFixture(t, false)

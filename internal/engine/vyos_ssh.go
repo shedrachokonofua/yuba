@@ -70,57 +70,57 @@ func (v *vyosSSH) credentials(ctx context.Context, cfg *config.VyOS, dir string,
 	}
 	key, err := vyosPublicKey([]byte(hostKey))
 	if err != nil {
-		return errors.New("vyos requires a valid host_key or YUBA_VYOS_HOST_KEY")
+		return fmt.Errorf("vyos requires a valid host_key or YUBA_VYOS_HOST_KEY: %w", ErrPreflightBlocked)
 	}
 	v.server = key
 	root, err := os.OpenRoot(dir)
 	if err != nil {
-		return errors.New("vyos cannot open repository root")
+		return fmt.Errorf("vyos cannot open repository root: %w", ErrPreflightBlocked)
 	}
 	defer root.Close()
 	pub, err := root.ReadFile(cfg.UserCA)
 	if err != nil {
-		return errors.New("vyos cannot read pinned user_ca")
+		return fmt.Errorf("vyos cannot read pinned user_ca: %w", ErrPreflightBlocked)
 	}
 	v.ca, err = vyosPublicKey(pub)
 	if err != nil {
-		return errors.New("vyos invalid user_ca")
+		return fmt.Errorf("vyos invalid user_ca: %w", ErrPreflightBlocked)
 	}
 	if alt := get("SSH_CA_PUBKEY"); alt != "" {
 		supplied, err := vyosPublicKey([]byte(alt))
 		if err != nil || !bytes.Equal(supplied.Marshal(), v.ca.Marshal()) {
-			return errors.New("vyos SSH_CA_PUBKEY disagrees with user_ca")
+			return fmt.Errorf("vyos SSH_CA_PUBKEY disagrees with user_ca: %w", ErrPreflightBlocked)
 		}
 	}
 	certBytes, err := os.ReadFile(get("YUBA_VYOS_CERTIFICATE"))
 	if err != nil {
-		return errors.New("vyos requires YUBA_VYOS_CERTIFICATE")
+		return fmt.Errorf("vyos requires YUBA_VYOS_CERTIFICATE: %w", ErrPreflightBlocked)
 	}
 	parsed, _, _, _, err := ssh.ParseAuthorizedKey(certBytes)
 	cert, ok := parsed.(*ssh.Certificate)
 	if err != nil || !ok || cert.CertType != ssh.UserCert || !bytes.Equal(cert.SignatureKey.Marshal(), v.ca.Marshal()) {
-		return errors.New("vyos requires a user certificate signed by user_ca")
+		return fmt.Errorf("vyos requires a user certificate signed by user_ca: %w", ErrPreflightBlocked)
 	}
 	var signer ssh.Signer
 	if path := get("YUBA_VYOS_IDENTITY"); path != "" {
 		keyBytes, err := os.ReadFile(path)
 		if err != nil {
-			return errors.New("vyos could not read SSH identity")
+			return fmt.Errorf("vyos could not read SSH identity: %w", ErrPreflightBlocked)
 		}
 		signer, err = ssh.ParsePrivateKey(keyBytes)
 		clear(keyBytes)
 		if err != nil {
-			return errors.New("vyos invalid SSH identity")
+			return fmt.Errorf("vyos invalid SSH identity: %w", ErrPreflightBlocked)
 		}
 	} else {
 		d := net.Dialer{Timeout: 5 * time.Second}
 		v.agent, err = d.DialContext(ctx, "unix", get("SSH_AUTH_SOCK"))
 		if err != nil {
-			return errors.New("vyos requires an SSH agent or YUBA_VYOS_IDENTITY")
+			return fmt.Errorf("vyos requires an SSH agent or YUBA_VYOS_IDENTITY: %w", ErrPreflightBlocked)
 		}
 		signers, err := agent.NewClient(v.agent).Signers()
 		if err != nil {
-			return errors.New("vyos could not list SSH agent identities")
+			return fmt.Errorf("vyos could not list SSH agent identities: %w", ErrPreflightBlocked)
 		}
 		for _, candidate := range signers {
 			if bytes.Equal(candidate.PublicKey().Marshal(), cert.Marshal()) {
@@ -133,11 +133,11 @@ func (v *vyosSSH) credentials(ctx context.Context, cfg *config.VyOS, dir string,
 		}
 	}
 	if signer == nil {
-		return errors.New("vyos certificate identity not loaded")
+		return fmt.Errorf("vyos certificate identity not loaded: %w", ErrPreflightBlocked)
 	}
 	v.signer, err = ssh.NewCertSigner(cert, signer)
 	if err != nil {
-		return errors.New("vyos certificate does not match identity")
+		return fmt.Errorf("vyos certificate does not match identity: %w", ErrPreflightBlocked)
 	}
 	return nil
 }
@@ -240,7 +240,23 @@ func (v *vyosSSH) exchange(operation string, input any) (vyosCompare, error) {
 	if reply.Step != operation {
 		// Never echo router-controlled text. Its errors can contain secrets.
 		switch reply.Step {
-		case "unsaved", "pending", "locked", "missing_required", "trust_missing", "stale", "rollback_unsafe", "native_load", "native_compare", "image_missing", "not_running":
+		case "unsaved", "pending", "locked", "missing_required", "trust_missing", "native_load", "native_compare":
+			if operation == "compare" {
+				return vyosCompare{}, fmt.Errorf("vyos %s: %s: %w", operation, reply.Step, ErrPreflightBlocked)
+			}
+			return vyosCompare{}, fmt.Errorf("vyos %s: %s", operation, reply.Step)
+		case "image_missing", "rollback_unsafe":
+			if operation == "preflight" || operation == "commit" {
+				return vyosCompare{}, fmt.Errorf("vyos %s: %s: %w", operation, reply.Step, ErrPreflightBlocked)
+			}
+			return vyosCompare{}, fmt.Errorf("vyos %s: %s", operation, reply.Step)
+		case "stale":
+			// Only pre-commit checks may return "stale"; post-commit uses "commit_unverified".
+			if operation == "compare" || operation == "preflight" || operation == "commit" {
+				return vyosCompare{}, fmt.Errorf("vyos %s: %s: %w", operation, reply.Step, ErrPreflightBlocked)
+			}
+			return vyosCompare{}, fmt.Errorf("vyos %s: %s", operation, reply.Step)
+		case "not_running", "commit_unverified":
 			return vyosCompare{}, fmt.Errorf("vyos %s: %s", operation, reply.Step)
 		}
 		return vyosCompare{}, fmt.Errorf("vyos %s failed", operation)
