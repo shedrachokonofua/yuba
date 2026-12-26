@@ -33,6 +33,18 @@ include:
       job_name: nix-build
       stage: build
       command: "nix build --no-link --print-out-paths"
+  - project: so/ci-templates
+    ref: e6ffcce434709bd6f619cc08ef84277aed63bcb0
+    file: /templates-v2/image/template.yml
+    inputs:
+      module_sha: e6ffcce434709bd6f619cc08ef84277aed63bcb0
+      job_name: mcp-image
+      stage: build
+      image_ref: "$CI_REGISTRY_IMAGE/mcp"
+      dockerfile: "Dockerfile.mcp"
+      platforms: "linux/amd64,linux/arm64"
+      branch_tag: "latest"
+      needs: [go-workspace]
 
 nix-build:
   variables:

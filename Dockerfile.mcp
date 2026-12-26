@@ -1,0 +1,20 @@
+FROM --platform=$BUILDPLATFORM docker.io/golang:1.26-alpine AS build
+ARG TARGETOS=linux
+ARG TARGETARCH
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY cmd ./cmd
+COPY internal ./internal
+RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
+    go build -trimpath -ldflags="-s -w" -o /out/yuba ./cmd/yuba
+
+FROM docker.io/node:22-slim
+RUN apt-get update -qq \
+    && apt-get install -y -qq --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && npm install -g --no-fund --no-audit --loglevel=error supergateway@4.2.1 \
+    && npm cache clean --force
+COPY --from=build /out/yuba /usr/local/bin/yuba
+USER 65532:65532
+ENTRYPOINT ["supergateway", "--stdio", "yuba mcp", "--outputTransport", "streamableHttp", "--host", "0.0.0.0", "--port", "8020", "--healthEndpoint", "/healthz"]
