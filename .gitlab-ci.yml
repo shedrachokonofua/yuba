@@ -42,7 +42,7 @@ include:
       stage: build
       image_ref: "$CI_REGISTRY_IMAGE/mcp"
       dockerfile: "Dockerfile.mcp"
-      platforms: "linux/amd64,linux/arm64"
+      platforms: "linux/amd64"
       branch_tag: "latest"
       needs: [go-workspace]
 
