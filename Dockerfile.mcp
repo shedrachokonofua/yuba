@@ -17,6 +17,5 @@ FROM docker.io/node:22-slim
 COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY --from=build /out/yuba /usr/local/bin/yuba
 COPY --from=js /usr/local/lib/node_modules/supergateway /usr/local/lib/node_modules/supergateway
-COPY --from=js /usr/local/bin/supergateway /usr/local/bin/supergateway
 USER 65532:65532
-ENTRYPOINT ["supergateway", "--stdio", "yuba mcp", "--outputTransport", "streamableHttp", "--host", "0.0.0.0", "--port", "8020", "--healthEndpoint", "/healthz"]
+ENTRYPOINT ["node", "/usr/local/lib/node_modules/supergateway/dist/index.js", "--stdio", "yuba mcp", "--outputTransport", "streamableHttp", "--host", "0.0.0.0", "--port", "8020", "--healthEndpoint", "/healthz"]
